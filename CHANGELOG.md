@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- `merge_peer` now preserves the source peer's cards instead of silently deleting them: cards are re-pointed at the target peer (items merged/deduplicated when the target already has a card for the same scope), and the result reports `cards_moved`.
+- Replaced deprecated `datetime.utcnow()` calls in the Hermes markdown import and Honcho import with timezone-aware `datetime.now(UTC)`.
+
 ## v0.3.1
 
 ### Fixed

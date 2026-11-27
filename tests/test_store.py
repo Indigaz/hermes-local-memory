@@ -103,3 +103,47 @@ def test_context_block_is_deterministic_and_source_labeled(tmp_path: Path) -> No
     assert "## Durable facts" in context
     assert "preserve history" in context
     assert "source=manual" in context
+
+
+def test_merge_peer_preserves_source_cards(tmp_path: Path) -> None:
+    from hermes_local_memory.store import LocalMemoryStore
+
+    store = LocalMemoryStore(tmp_path / "memory.sqlite")
+    store.initialize()
+    store.upsert_peer("source", display_name="Source", kind="human")
+    store.upsert_peer("target", display_name="Target", kind="human")
+    store.upsert_peer("other", display_name="Other", kind="ai")
+    store.set_card(subject_peer_id="source", observer_peer_id="other", items=["Source card line"])
+    store.set_card(subject_peer_id="target", observer_peer_id="other", items=["Target card line"])
+
+    result = store.merge_peer("source", "target", source="test")
+
+    assert result["deleted"] is True
+    assert result["moved"]["cards_moved"] == 1
+    # Source peer is gone, and its card content survived as a merged target card.
+    assert store.resolve_peer("source") is None
+    assert store.get_card(subject_peer_id="target", observer_peer_id="other") == [
+        "Target card line",
+        "Source card line",
+    ]
+
+
+def test_merge_peer_moves_source_card_observer(tmp_path: Path) -> None:
+    from hermes_local_memory.store import LocalMemoryStore
+
+    store = LocalMemoryStore(tmp_path / "memory.sqlite")
+    store.initialize()
+    store.upsert_peer("source", display_name="Source", kind="ai")
+    store.upsert_peer("target", display_name="Target", kind="ai")
+    store.upsert_peer("human", display_name="Human", kind="human")
+    store.set_card(
+        subject_peer_id="human", observer_peer_id="source", items=["Card under source observer"]
+    )
+
+    result = store.merge_peer("source", "target", source="test")
+
+    assert result["deleted"] is True
+    assert result["moved"]["cards_moved"] == 1
+    assert store.get_card(subject_peer_id="human", observer_peer_id="target") == [
+        "Card under source observer"
+    ]

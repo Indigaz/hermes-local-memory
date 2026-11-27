@@ -4,7 +4,7 @@ import json
 import re
 import shutil
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -267,7 +267,7 @@ def apply_honcho_import_plan(plan: dict[str, Any], *, backup: bool = True) -> di
 
 
 def _backup_db(target_db: Path) -> Path:
-    timestamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
+    timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
     backup_path = target_db.with_name(f"{target_db.name}.{timestamp}.bak")
     shutil.copy2(target_db, backup_path)
     return backup_path

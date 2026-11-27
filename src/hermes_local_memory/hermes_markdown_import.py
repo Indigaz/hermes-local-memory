@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -310,7 +310,7 @@ def _warnings(source: Path, user_entries: list[str], memory_entries: list[str]) 
 
 
 def _backup_db(target_db: Path) -> Path:
-    timestamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
+    timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
     backup_path = target_db.with_name(f"{target_db.name}-backup-{timestamp}.sqlite")
     shutil.copy2(target_db, backup_path)
     return backup_path

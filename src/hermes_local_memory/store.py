@@ -200,10 +200,80 @@ class LocalMemoryStore:
                 "update facts set observer_peer_id = ? where observer_peer_id = ?",
                 (target_peer_id, source_peer_id),
             )
+            # Preserve the source peer's cards instead of dropping them: re-point
+            # each card to the target peer (merging items when the target already
+            # has a card for the same scope), then delete the source card rows.
+            source_cards = conn.execute(
+                """
+                select subject_peer_id, observer_peer_id, scope, scope_id, content_json
+                from cards
+                where subject_peer_id = ? or observer_peer_id = ?
+                """,
+                (source_peer_id, source_peer_id),
+            ).fetchall()
+            cards_moved = 0
+            for card in source_cards:
+                new_subject = (
+                    target_peer_id
+                    if card["subject_peer_id"] == source_peer_id
+                    else card["subject_peer_id"]
+                )
+                new_observer = (
+                    target_peer_id
+                    if card["observer_peer_id"] == source_peer_id
+                    else card["observer_peer_id"]
+                )
+                new_items = list(json.loads(card["content_json"] or "[]"))
+                existing = conn.execute(
+                    """
+                    select content_json from cards
+                    where subject_peer_id = ? and observer_peer_id = ?
+                      and scope = ? and scope_id = ?
+                    """,
+                    (new_subject, new_observer, card["scope"], card["scope_id"]),
+                ).fetchone()
+                if existing is not None:
+                    merged = list(
+                        dict.fromkeys(
+                            list(json.loads(existing["content_json"] or "[]")) + new_items
+                        )
+                    )
+                    conn.execute(
+                        """
+                        update cards
+                        set content_json = ?, updated_at = datetime('now')
+                        where subject_peer_id = ? and observer_peer_id = ?
+                          and scope = ? and scope_id = ?
+                        """,
+                        (
+                            self._json(merged),
+                            new_subject,
+                            new_observer,
+                            card["scope"],
+                            card["scope_id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        insert into cards(
+                          subject_peer_id, observer_peer_id, scope, scope_id, content_json
+                        ) values (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_subject,
+                            new_observer,
+                            card["scope"],
+                            card["scope_id"],
+                            card["content_json"],
+                        ),
+                    )
+                cards_moved += 1
             conn.execute(
                 "delete from cards where subject_peer_id = ? or observer_peer_id = ?",
                 (source_peer_id, source_peer_id),
             )
+            counts["cards_moved"] = cards_moved
             conn.execute("delete from peers where id = ?", (source_peer_id,))
             if keep_source_alias:
                 conn.execute(
