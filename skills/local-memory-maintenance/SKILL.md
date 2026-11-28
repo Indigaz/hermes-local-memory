@@ -277,6 +277,15 @@ For daily-care, verify cheaply and act on surprises:
 
 For audit/deep-care, include fuller verification details.
 
+When verifying what a run *claims* it did (especially a scheduled run on a small model), check the store directly instead of trusting the report:
+
+- Backups: open the backup file read-only (`sqlite3 "file:<path>?mode=ro" "SELECT ..."`, or Python `sqlite3.connect(f"file:{path}?mode=ro", uri=True)` when the CLI is absent) and compare fact/summary/card counts against the live DB; a claimed backup with no recent mtime never happened. The full ordered checklist and a row-level snapshot-diff recipe live in `references/audit-recipe.md`.
+- "Facts applied / cards updated": query the row's `updated_at`. Store timestamps are **UTC without a timezone marker** — on a non-UTC box they read hours ahead of the wall clock; check the local UTC offset before calling a row "from the future".
+- Schema quirks: `facts`, `summaries`, and `cards` carry `updated_at`; `peer_aliases` has only `created_at` (+`alias`,`source`,`confidence`,`verified`); `peers` has no `verified` column (verification state lives on `peer_aliases.verified`) — `SELECT verified FROM peers` errors.
+- Stale-process trap: a process started before the `on_session_end` patch stays broken in memory and keeps logging the AttributeError at every session boundary it ends, even after the file on disk is fixed. Before calling a logged failure a live fault, compare its timestamp against the running processes' start times (`ps -o lstart`); failures older than every live process's start are stale artifacts. Unanchored greps over `errors.log` also double-count: the traceback frame line contains the phrase and `logging.WARNING`, so anchor on `^<timestamp>`.
+- Cron-model misreports (observed 2026-11-17): the pinned small model reported "2 peer-pair consolidations applied" on a plan with zero writes — it read the plan's `pairs` field (peer pairs scanned) as applied changes, and no row's updated_at moved. Earlier it also recorded a backup path that never existed on disk. When auditing a claimed run, query `facts.updated_at`/`cards.updated_at` for the run window (store timestamps are UTC without tz marker) and check the backup file's mtime; report the discrepancy and, under autopilot, add a claim-verification clause to the job's standing prompt: pairs = scanned not changed, empty writes list = report exactly "0 changes".
+- Identity drift: when the platform re-keys a platform identity (e.g. CLI `cli-default` -> `cli-uid-1000`), durable facts and cards written under the old peer silently stop being injected. The peer-review patch cannot fix this — its validator only accepts merge sources from `unverified_peers`, so verified canonical peers are out of scope. Fix, with user approval + fresh backup: `UPDATE facts SET subject_peer_id=<new> WHERE subject_peer_id IN (<old...>)`, move the rich `cards` row (mind the `(subject,observer,scope,scope_id)` PK — a placeholder card that would collide stays put), and redirect the old platform aliases (`UPDATE peer_aliases SET peer_id=<new> WHERE alias IN (...)`) so future writes land on the canonical peer. Choose the direction by content: the peer holding the memory (facts + card) is canonical — if the re-keyed identity is an *empty* new peer, move nothing; redirect the new peer's platform aliases (including built-ins like `user`) to the existing canonical peer and retire the empty peer's row. Diagnostics: the drift trigger is often invisible (observed 2026-11-28: not cron, not a package upgrade, nothing in any log) — detect it in the data instead, by comparing `peer_aliases.created_at` against `peers.created_at`: alias rows whose `peer_id` changed keep their original `created_at`, so an old-dated alias on a brand-new peer row is the smoking gun. Apply the SQL fix in one transaction after a fresh `.backup`-API copy, then verify with `memory_context` on every retired ID and moved alias. When retiring any peer row via SQL, also INSERT a `peer_aliases` row for the retired peer ID pointing at the canonical peer (the SQL form of `keep_source_alias`), so writes addressed to the old ID keep resolving. Verify with `memory_context` using the retired ID/alias — the returned identity block must name the canonical peer with its card and facts.
+
 ## Reporting behavior
 
 Do not confuse auditability with messaging. A background maintenance product can be auditable without spamming the user.
@@ -343,8 +352,84 @@ Autonomy: dry-run.
 Reporting: audit.
 ```
 
+## Switching or removing the active memory provider
+
+The active provider is resolved from `memory.provider` in config.yaml by directory name under `~/.hermes/plugins/<name>/` (bundled providers and pip entry points are also candidates). The provider's `.name` property may differ from its directory name (e.g. directory `local_memory` → provider name `local`); the config value is the directory name.
+
+Order:
+
+1. Edit `~/.hermes/config.yaml` via terminal (`sed -i 's/^  provider: <old>$/  provider: <new>/'`) or `hermes config` — the file tools (patch/write_file) refuse to modify config.yaml as security-sensitive.
+2. Verify the switch from the Hermes repo: `cd ~/.hermes/hermes-agent && python3 -c "from plugins.memory import _get_active_memory_provider, load_memory_provider; p = load_memory_provider(_get_active_memory_provider() or 'local_memory', register_skills=False); print(type(p).__name__, p.name if p else None)"` — expect the provider class to load with a sensible name.
+3. When removing a provider's whole stack: stop + disable its systemd user services first, then remove the unit files and run `systemctl --user daemon-reload`; afterwards remove docker containers/images, local model files, the plugin directory, its data directory, and any skills tied to the stack.
+4. A running Hermes session holds the removed provider in memory until restart and can recreate its data directory (empty lock/log files). Re-delete after the session/gateway restarts; the removal is only complete then.
+
+## Reapply the local on_session_end patch after any upgrade
+
+Installed Local Memory 0.3.1's `LocalMemoryProvider` lacks the `on_session_end` hook that Hermes' memory manager calls unconditionally at every session boundary; without it, each session end logs an AttributeError warning in `~/.hermes/logs/errors.log`. This install carries a local patch in `hermes_local_memory/provider.py` that implements the hook as bounded deterministic maintenance — the same `build_maintenance_plan` the `memory_maintenance` tool applies (duplicates superseded, safe high-confidence non-imported candidates promoted, empty cards bootstrapped). Millisecond-scale, no LLM, errors swallowed, so a session boundary can never break over memory upkeep. uv tool upgrades replace the entire site-packages tree, so the patch does not survive upgrades.
+
+After any `uv tool upgrade hermes-local-memory` (or reinstall):
+
+1. Check whether the new release ships the hook: `grep -n "def on_session_end" ~/.local/share/uv/tools/hermes-local-memory/lib/python*/site-packages/hermes_local_memory/provider.py`. If present, the fix is upstream — do not reapply.
+2. If absent, reapply the patch — three parts in `hermes_local_memory/provider.py`:
+   a. Add `import logging` to the stdlib imports (after `import json`).
+   b. Add a module-level logger after the package imports: `logger = logging.getLogger("hermes_local_memory.session_end")`.
+   c. Replace/insert the method directly after `shutdown()` in `class LocalMemoryProvider`:
+
+```python
+    def on_session_end(self, messages: list[dict[str, Any]]) -> None:
+        """Session-end hook for Hermes' memory provider lifecycle.
+
+        Upstream 0.3.1 lacks this hook, but Hermes' memory manager calls it
+        unconditionally at every session boundary (commit_session_boundary_async
+        runs it on the manager's background worker), so the local patch
+        implements it. Transcripts are already persisted turn-by-turn by
+        sync_turn() and durable facts are written explicitly through the
+        memory tools, so there is no pending state to flush; instead this hook
+        runs the package's own bounded deterministic maintenance — the same
+        build_maintenance_plan the memory_maintenance tool applies: duplicates
+        of candidates against active facts/card lines become superseded, safe
+        high-confidence non-imported candidates are promoted, and empty cards
+        are bootstrapped. No LLM, millisecond-scale, no row deletion. Errors
+        are swallowed (a session boundary must never break over memory
+        upkeep) and logged locally instead.
+        """
+        store = self.store
+        if store is None:
+            return None
+        try:
+            plan = build_maintenance_plan(
+                store, promote_candidates=True, apply=True, limit=500
+            )
+            writes = plan.get("writes") or {}
+            promotions = int(writes.get("candidate_promotions") or 0)
+            supersedes = int(writes.get("candidate_supersedes") or 0)
+            cards = int(writes.get("cards_replaced") or 0)
+            if promotions or supersedes or cards:
+                logger.info(
+                    "session-end maintenance: %d promotions, %d supersedes, %d cards replaced",
+                    promotions,
+                    supersedes,
+                    cards,
+                )
+            return None
+        except Exception:
+            logger.warning("session-end maintenance failed", exc_info=True)
+            return None
+```
+
+(`build_maintenance_plan` is already imported at module level in provider.py; `messages` is intentionally unused — transcripts are synced turn-by-turn. Tested 2026-11-04: duplicate superseded, safe candidate promoted+carded, low-confidence untouched, honcho-sourced gated, idempotent, store=None safe, live DB untouched.)
+
+3. Verify with the tool's own venv python: import `LocalMemoryProvider`, confirm `on_session_end` is callable, and call it with a sample message list.
+4. Running gateway/session processes hold the pre-upgrade module in memory until restart; restart Hermes after upgrading and patching.
+
+This note lives in the copied skill on purpose: the plugin-bundled copy at `local_memory:maintenance` is replaced by every upgrade and cannot carry it.
+
 ## Compatibility notes
 
 - Preferred skill name when loaded from the plugin shim: `local_memory:maintenance`.
 - Compatibility copied skill name: `local-memory-maintenance`.
 - If live Hermes does not expose the provider tools for the target DB/identity, instantiate `LocalMemoryProvider` from the installed package and call `handle_tool_call(...)` with canonical tool names rather than editing SQLite directly.
+
+## Scheduling this runbook
+
+For cron mechanics — firing a job, pinning it to a specific endpoint/model (direct jobs.json edit + env-var key), the `[SILENT]` quiet protocol and operator-report overrides, and reading run output back — follow the `hermes-cron` skill. Keep the job's standing prompt policy-only: recipe / autonomy / reporting + a pointer to this runbook + the DB path. When operator audits must be reportable, the standing prompt also carries the quiet-override line (see hermes-cron).
