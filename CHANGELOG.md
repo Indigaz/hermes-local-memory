@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.5.0
+
 ### Added
 
 - Raw message history search: `memory_search_messages` provider tool and `search-messages` CLI command. `messages_fts` was fully indexed but never queried; the only search path covered durable facts, so exact identifiers, numbers, and dates stated only in conversation were unreachable. Benchmark evidence (roborick1, r/hermesagent seven-setup comparison) shows searchable full history is the winning pattern for exact-detail recall.
@@ -13,6 +15,10 @@
 ### Changed
 
 - `maintenance` plans (CLI and `memory_maintenance` tool) include the identity-drift `warnings` list.
+
+### Documented
+
+- README banner plus documentation for the robustness features: `memory_search_messages` / `search-messages`, `doctor`, `rebuild-index`, identity-drift warnings, and schema v2 notes.
 
 ## v0.4.0
 
@@ -36,12 +42,6 @@
 - Markdown and Honcho importers truncate over-long content with a warning instead of failing, and use timezone-aware `datetime.now(UTC)` timestamps.
 - Honcho API import/export resilience: 400/403/404 responses degrade to skipped-card warnings instead of aborting the run; `HonchoApiError` carries `status_code`.
 - Maintenance runbook synced with operational lessons (schema quirks, stale-process trap, cron-model misreport, identity-drift repair recipe) plus `references/audit-recipe.md`.
-
-## Unreleased
-
-### Fixed
-
-- Replaced deprecated `datetime.utcnow()` calls in the Hermes markdown import and Honcho import with timezone-aware `datetime.now(UTC)`.
 
 ## v0.3.1
 
