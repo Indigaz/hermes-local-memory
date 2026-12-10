@@ -1,10 +1,32 @@
 # Changelog
 
+## v0.4.0
+
+### Added
+
+- Schema v2 migration framework: idempotent `_apply_migrations()` driven by a `schema_migrations` table. Migrates existing v1 databases in place — adds the `sessions.reflected_to_message_id` checkpoint column plus four lookup indexes (fact status, session messages, peer aliases, summary scope). `SCHEMA_VERSION` is now 2. (Verification: opening a copy of a v1 production database leaves `PRAGMA user_version` at 2 with the new column and indexes present; a second open is a no-op.)
+- `textnorm` module with shared deterministic `normalize_key()` / `content_key()`, replacing divergent inline normalizers in consolidation and peer review.
+- `Store.transaction()` context manager and a `connect()` busy timeout (default 5s); `merge_peer()` fact/card/message reassignment now runs inside one transaction.
+- `messages --tail` CLI flag shows the most recent messages instead of the oldest; non-JSON CLI plan rendering no longer prints raw dict reprs.
+- `Store.count_facts()` for cheap bounded maintenance scans.
+- Observer-aware fact search: `search_facts(observer_peer_id=...)` returns facts owned by the observer when `subject_peer_id` is omitted, otherwise cross-peer observation rows; `audit` reports fact totals per peer.
+- `build_context()` resolves `peer_aliases` rows for subject and observer, so runtime-scoped ids (e.g. `desktop:uid:1000`) still see the canonical peer's cards and facts.
+- Provider idempotency: turn-scoped event ids derived from a stable `turn_id` make replayed or continued turns update instead of duplicate; built-in `user`/`ai` aliases are first-write-wins so they stop churning between platform sessions.
+- Provider runtime-peer reconciliation: a fresh platform peer id that maps, via an existing alias, to a canonical peer is merged into it instead of fragmenting memory.
+- Reflection durability: the per-session `reflected_to_message_id` checkpoint advances only after a patch apply succeeds; failed applies leave the message range eligible for retry. `reflection-maintenance` and `consolidation-maintenance` accept `--observer`/`--subject`.
+- Peer/card/candidate review hardening: `mark_canonical` support, alias-redirect validation, supersede validation against active facts, and the `MAX_FACT_CHARS` size limit enforced at store level.
+
+### Changed
+
+- `merge_peer()` now preserves the source peer's cards: card items are merged (deduplicated) into the target peer's card per scope and the result reports `cards_touched` / `card_lines_added`; a same-content guard skips no-op merges. This replaces the earlier silent card deletion and the intermediate card-re-pointing approach. (Verification: `test_merge_peer_preserves_source_card_lines` and the merge-peer regression tests.)
+- Markdown and Honcho importers truncate over-long content with a warning instead of failing, and use timezone-aware `datetime.now(UTC)` timestamps.
+- Honcho API import/export resilience: 400/403/404 responses degrade to skipped-card warnings instead of aborting the run; `HonchoApiError` carries `status_code`.
+- Maintenance runbook synced with operational lessons (schema quirks, stale-process trap, cron-model misreport, identity-drift repair recipe) plus `references/audit-recipe.md`.
+
 ## Unreleased
 
 ### Fixed
 
-- `merge_peer` now preserves the source peer's cards instead of silently deleting them: cards are re-pointed at the target peer (items merged/deduplicated when the target already has a card for the same scope), and the result reports `cards_moved`.
 - Replaced deprecated `datetime.utcnow()` calls in the Hermes markdown import and Honcho import with timezone-aware `datetime.now(UTC)`.
 
 ## v0.3.1

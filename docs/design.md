@@ -92,7 +92,8 @@ The package exposes a Hermes-compatible provider lifecycle without importing Her
 src/hermes_local_memory/
   provider.py       Hermes-compatible provider lifecycle and tools
   store.py          SQLite store and deterministic retrieval core
-  schema.py         SQLite schema
+  schema.py         SQLite schema and versioned migrations
+  textnorm.py       Shared deterministic text normalization keys
   honcho_import.py  Read-only Honcho import planner
   cli.py            Inspection, repair, and import-planning CLI
   __init__.py       Public exports
@@ -152,10 +153,10 @@ This is the core mechanism for stable multi-person support.
 Sessions represent conversation lanes.
 
 ```sql
-sessions(id, profile_id, platform, external_id, title, scope, timestamps, metadata_json)
+sessions(id, profile_id, platform, external_id, title, scope, timestamps, metadata_json, reflected_to_message_id)
 ```
 
-The session title is metadata, not identity. Stable platform/session keys should remain stable even if a chat is renamed.
+The session title is metadata, not identity. Stable platform/session keys should remain stable even if a chat is renamed. `reflected_to_message_id` is the reflection checkpoint: the highest message id already distilled for this session. It advances only when a reflection patch apply succeeds.
 
 ### `session_peers`
 
