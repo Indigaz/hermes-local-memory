@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Raw message history search: `memory_search_messages` provider tool and `search-messages` CLI command. `messages_fts` was fully indexed but never queried; the only search path covered durable facts, so exact identifiers, numbers, and dates stated only in conversation were unreachable. Benchmark evidence (roborick1, r/hermesagent seven-setup comparison) shows searchable full history is the winning pattern for exact-detail recall.
+- `doctor` CLI command: read-only self-test covering schema version, FTS index integrity, identity drift patterns, and builtin alias resolution. Exits non-zero on hard failures so cron jobs can alert on it.
+- `rebuild-index` CLI command: rebuilds both FTS indexes from their base tables and reports post-rebuild status.
+- `Store.fts_status()` / `Store.rebuild_fts()`: index-vs-base integrity checks. Index-side counts use the FTS5 `*_docsize` shadow tables — plain SELECTs on external-content FTS tables proxy to the content table and cannot observe index state.
+- Identity drift detection: `Store.detect_identity_drift()` flags ghost peers (aliases pointing at peers with zero memory in every role) and a builtin `user` alias resolving to a peer without subject-role memory while other peers hold it. This is the failure mode where runtime surfaces register new peer ids (e.g. `tui-uid-1000`), context injection renders empty, and nothing errors. Drift warnings ride along in every `maintenance` plan under `warnings`.
+
+### Changed
+
+- `maintenance` plans (CLI and `memory_maintenance` tool) include the identity-drift `warnings` list.
+
 ## v0.4.0
 
 ### Added

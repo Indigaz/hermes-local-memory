@@ -582,6 +582,33 @@ hermes-local-memory --db memory.sqlite maintenance \
 
 Hermes cron jobs can use this all-pairs result as the first pass, then reason per pair about what should be applied, skipped, or escalated. The provider tool returns a compact summary for scheduled jobs; the CLI can emit full JSON for deeper inspection.
 
+Every `maintenance` plan also carries a `warnings` list: identity-drift patterns detected in the store (see below). Silent identity fragmentation surfaces in every run instead of only when context injection comes up empty.
+
+### Self-test health check
+
+`doctor` runs a read-only health check and exits non-zero on hard failures, so scheduled jobs can alert on it:
+
+```bash
+hermes-local-memory --db memory.sqlite doctor
+```
+
+Checks performed:
+
+- **schema_version** — the stored schema version matches the code's `SCHEMA_VERSION` (fail).
+- **fts_integrity** — every base-table row has an FTS index entry; a gap means search silently misses rows (fail). Index-side counts come from the FTS5 `*_docsize` shadow tables, because plain SELECTs on external-content FTS tables proxy to the content table and cannot see index state.
+- **identity_drift** — ghost peers (aliases pointing at peers with zero facts, cards, and messages in every role) and a builtin `user` alias resolving to a peer without subject-role memory while another peer holds it (warn).
+- **builtin_alias:user / builtin_alias:ai** — builtin aliases resolve to real peers; missing aliases are a warning, not a failure, because a fresh store legitimately has none until the first conversation.
+
+### Rebuild search indexes
+
+If `doctor` reports an FTS gap — search silently missing rows that exist in the base tables, typical after index corruption or a partial restore — rebuild both indexes from the base tables:
+
+```bash
+hermes-local-memory --db memory.sqlite rebuild-index
+```
+
+The command is idempotent, reports post-rebuild counts, and exits non-zero if a gap remains.
+
 ### Plan a Honcho SQLite fixture import
 
 The SQLite importer is a fallback for tests, fixtures, and local forensic work where a Honcho-shaped SQLite export is available:

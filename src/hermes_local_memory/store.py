@@ -815,6 +815,218 @@ class LocalMemoryStore:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def detect_identity_drift(self) -> list[dict[str, Any]]:
+        """Detect silent identity-drift patterns and return warnings.
+
+        Identity drift happens when runtime surfaces register new peer ids
+        (e.g. tui-uid-1000, desktop-uid-1000) while the real memory lives
+        under another peer. The agent then sees an empty context block with
+        no error — the failure mode is silent. These checks make it loud.
+
+        A peer "has memory" when it appears in any role: facts as subject or
+        observer, cards as subject or observer, or messages it authored.
+        """
+        warnings: list[dict[str, Any]] = []
+        with self.transaction() as conn:
+            peers = [row["id"] for row in conn.execute("select id from peers").fetchall()]
+            aliases = [
+                (row["alias"], row["peer_id"])
+                for row in conn.execute("select alias, peer_id from peer_aliases").fetchall()
+            ]
+            memory: dict[str, dict[str, int]] = {}
+            for pid in peers:
+                memory[pid] = {
+                    "facts_subject": conn.execute(
+                        "select count(*) from facts where subject_peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                    "facts_observer": conn.execute(
+                        "select count(*) from facts where observer_peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                    "cards_subject": conn.execute(
+                        "select count(*) from cards where subject_peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                    "cards_observer": conn.execute(
+                        "select count(*) from cards where observer_peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                    "messages": conn.execute(
+                        "select count(*) from messages where peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                }
+
+            # Check 1: the builtin human entry alias resolves to a peer with
+            # no subject-role memory — context injection renders empty.
+            # ('ai' is excluded: an AI peer legitimately holds memory only
+            # in the observer role.)
+            for alias_name, peer_id in aliases:
+                if alias_name == "user":
+                    counts = memory.get(peer_id)
+                    if (
+                        counts is not None
+                        and counts["facts_subject"] == 0
+                        and counts["cards_subject"] == 0
+                    ):
+                        # Only drift when the memory actually lives elsewhere:
+                        # a brand-new user with no facts/cards yet is normal.
+                        holders = [
+                            pid
+                            for pid in peers
+                            if pid != peer_id
+                            and (
+                                memory[pid]["facts_subject"]
+                                or memory[pid]["cards_subject"]
+                            )
+                        ]
+                        if not holders:
+                            continue
+                        warnings.append(
+                            {
+                                "check": "builtin_alias_empty_peer",
+                                "severity": "warn",
+                                "detail": (
+                                    f"alias 'user' resolves to peer '{peer_id}' which has "
+                                    "no facts or cards; context injection will render empty"
+                                ),
+                                "suggestion": (
+                                    "point 'user' at the peer holding the memory (set_alias) "
+                                    "or merge the empty peer (merge_peer)"
+                                ),
+                            }
+                        )
+
+            # Check 2: ghost peers — zero memory in every role, yet aliases
+            # point at them. Typical runtime identity fragments.
+            alias_targets: dict[str, list[str]] = {}
+            for alias_name, peer_id in aliases:
+                alias_targets.setdefault(peer_id, []).append(alias_name)
+            for pid in peers:
+                counts = memory[pid]
+                has_memory = any(counts.values())
+                if not has_memory and pid in alias_targets:
+                    warnings.append(
+                        {
+                            "check": "ghost_peer",
+                            "severity": "warn",
+                            "detail": (
+                                f"peer '{pid}' has aliases {alias_targets[pid]} but no "
+                                "facts, cards, or messages in any role"
+                            ),
+                            "suggestion": (
+                                "likely a runtime identity fragment; merge into the peer "
+                                "holding the memory (merge_peer with keep_source_alias=True)"
+                            ),
+                        }
+                    )
+        return warnings
+
+    def fts_status(self) -> dict[str, Any]:
+        """Compare base-table row counts against their FTS indexes.
+
+        A nonzero gap means the FTS index is out of sync with the base
+        tables (e.g. an index lost to corruption, or a partial restore);
+        search would silently miss those rows until rebuild-index runs.
+
+        NOTE: plain SELECTs on an external-content FTS5 table proxy to the
+        content table, so count(*) on the fts table cannot see index state.
+        The *_docsize shadow tables hold one row per indexed document and
+        are the only reliable index-side counter.
+        """
+        with self.transaction() as conn:
+            messages = conn.execute("select count(*) from messages").fetchone()[0]
+            messages_fts = conn.execute(
+                "select count(*) from messages_fts_docsize"
+            ).fetchone()[0]
+            facts = conn.execute("select count(*) from facts").fetchone()[0]
+            facts_fts = conn.execute(
+                "select count(*) from facts_fts_docsize"
+            ).fetchone()[0]
+        return {
+            "messages": messages,
+            "messages_fts": messages_fts,
+            "messages_gap": messages - messages_fts,
+            "facts": facts,
+            "facts_fts": facts_fts,
+            "facts_gap": facts - facts_fts,
+            "healthy": messages == messages_fts and facts == facts_fts,
+        }
+
+    def rebuild_fts(self) -> dict[str, Any]:
+        """Rebuild both FTS indexes from their base tables; returns status."""
+        with self.transaction() as conn:
+            conn.execute("insert into messages_fts(messages_fts) values('rebuild')")
+            conn.execute("insert into facts_fts(facts_fts) values('rebuild')")
+        return self.fts_status()
+
+    def self_test(self) -> dict[str, Any]:
+        """Offline read-only health check: schema, indexes, identity.
+
+        Returns {"ok": bool, "checks": [...]}. ok is False only for hard
+        failures (schema version mismatch, FTS gap); drift is a warning.
+        """
+        checks: list[dict[str, Any]] = []
+        with self.transaction() as conn:
+            row = conn.execute(
+                "select value from meta where key = 'schema_version'"
+            ).fetchone()
+            stored = row["value"] if row is not None else None
+        checks.append(
+            {
+                "check": "schema_version",
+                "status": "pass" if stored == str(SCHEMA_VERSION) else "fail",
+                "detail": f"stored={stored} expected={SCHEMA_VERSION}",
+            }
+        )
+
+        fts = self.fts_status()
+        checks.append(
+            {
+                "check": "fts_integrity",
+                "status": "pass" if fts["healthy"] else "fail",
+                "detail": (
+                    f"messages {fts['messages']}/{fts['messages_fts']}, "
+                    f"facts {fts['facts']}/{fts['facts_fts']}"
+                    + ("" if fts["healthy"] else " — run rebuild-index")
+                ),
+            }
+        )
+
+        drift = self.detect_identity_drift()
+        checks.append(
+            {
+                "check": "identity_drift",
+                "status": "pass" if not drift else "warn",
+                "detail": (
+                    "; ".join(w["detail"] for w in drift)
+                    if drift
+                    else "no drift patterns detected"
+                ),
+                "warnings": drift,
+            }
+        )
+
+        with self.transaction() as conn:
+            builtin = {
+                row["alias"]: row["peer_id"]
+                for row in conn.execute(
+                    "select alias, peer_id from peer_aliases where alias in ('user', 'ai')"
+                ).fetchall()
+            }
+        for name in ("user", "ai"):
+            target = builtin.get(name)
+            # Missing builtin aliases are a warning, not a failure: a fresh
+            # store legitimately has none until the first conversation. The
+            # dangerous case (alias exists but points at an empty peer) is
+            # covered by detect_identity_drift.
+            checks.append(
+                {
+                    "check": f"builtin_alias:{name}",
+                    "status": "pass" if target else "warn",
+                    "detail": f"resolves to {target}" if target else "missing (not yet set)",
+                }
+            )
+
+        ok = not any(c["status"] == "fail" for c in checks)
+        return {"ok": ok, "checks": checks}
+
     def message_exists_by_source_id(self, source_message_id: str) -> bool:
         with self.transaction() as conn:
             row = conn.execute(

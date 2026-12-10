@@ -73,6 +73,8 @@ Sessions represent conversation lanes. A Telegram DM, CLI conversation, or group
 
 `memory_search` searches active facts through SQLite FTS5. Fact search is observer-aware: `search_facts(observer_peer_id=...)` returns facts owned by the observer when no subject is given, and cross-peer observation rows when a subject is given.
 
+`memory_search_messages` searches the raw message history through the same FTS5 machinery (`search_messages(session_id=..., peer_id=..., role=..., limit=...)`). Durable facts cover distilled knowledge; exact identifiers, numbers, and dates only ever stated in conversation live in raw history, and this tool makes them reachable. Results are ranked by FTS relevance and labeled with their session, peer, and role.
+
 ### Inspectable context injection
 
 `prefetch()` builds an injected context block. `memory_context` returns the exact same block for inspection. Context Builder v2 renders explicit sections for identity/session metadata, aliases, compact peer card, active durable facts, latest session summary, and query-relevant active facts. Candidate facts and raw message windows are excluded from ordinary prompt injection. Subject and observer identifiers are resolved through `peer_aliases`, so a runtime-scoped id (e.g. `desktop:uid:1000`) still sees the canonical peer's card and facts instead of an empty context.
@@ -103,6 +105,7 @@ The provider exposes these tool schemas:
 - `memory_get_card`
 - `memory_set_card`
 - `memory_search`
+- `memory_search_messages`
 - `memory_context`
 - `memory_conclude`
 - `memory_consolidate`

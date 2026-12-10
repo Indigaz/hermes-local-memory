@@ -135,6 +135,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     search_messages.add_argument("--json", action="store_true", help="Print JSON")
 
+    doctor = sub.add_parser(
+        "doctor", help="Self-test: schema, FTS integrity, identity drift, builtin aliases"
+    )
+    doctor.add_argument("--json", action="store_true", help="Print JSON")
+
+    rebuild_index = sub.add_parser(
+        "rebuild-index", help="Rebuild FTS indexes from base tables (fixes search gaps)"
+    )
+    rebuild_index.add_argument("--json", action="store_true", help="Print JSON")
+
     context = sub.add_parser("context", help="Render inspectable local memory context")
     context.add_argument("--peer", required=True, help="Subject peer id or alias")
     context.add_argument("--observer", required=True, help="Observer peer id or alias")
@@ -679,6 +689,26 @@ def main(argv: list[str] | None = None) -> int:
             as_json=args.json,
         )
         return 0
+    if args.command == "doctor":
+        result = store.self_test()
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            for check in result["checks"]:
+                print(f"[{check['status'].upper():4}] {check['check']}: {check['detail']}")
+            print(f"doctor: {'OK' if result['ok'] else 'FAILURES PRESENT'}")
+        return 0 if result["ok"] else 1
+    if args.command == "rebuild-index":
+        status = store.rebuild_fts()
+        if args.json:
+            print(json.dumps(status, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"rebuilt: messages {status['messages']}/{status['messages_fts']}, "
+                f"facts {status['facts']}/{status['facts_fts']} — "
+                + ("healthy" if status["healthy"] else "STILL GAPED")
+            )
+        return 0 if status["healthy"] else 1
     if args.command == "context":
         peer_id = _resolve_required_peer_id(store, args.peer)
         observer_id = _resolve_required_peer_id(store, args.observer)
@@ -968,6 +998,9 @@ def _print_maintenance_plan(plan: dict[str, Any], *, as_json: bool) -> None:
     print("counts:")
     for key, value in plan["counts"].items():
         print(f"  {key}: {value}")
+    for warning in plan.get("warnings", []):
+        print(f"WARNING [{warning['check']}] {warning['detail']}")
+        print(f"  fix: {warning['suggestion']}")
     changed = [
         pair
         for pair in plan.get("pairs", [])
