@@ -181,7 +181,7 @@ Messages are indexed with SQLite FTS5.
 Durable memory statements.
 
 ```sql
-facts(id, subject_peer_id, observer_peer_id, scope, scope_id, kind, content, confidence, status, source, evidence_json, timestamps)
+facts(id, subject_peer_id, observer_peer_id, scope, scope_id, kind, content, confidence, status, source, evidence_json, superseded_by_fact_id, timestamps)
 ```
 
 Facts are currently the main searchable memory unit. They can link to evidence message IDs.
@@ -192,6 +192,8 @@ Current statuses:
 - `candidate`
 - `superseded`
 - `retracted`
+
+Since schema v3, `superseded` facts carry first-class provenance: `superseded_by_fact_id` points at the fact that replaced them. `Store.supersede_fact()` retires an active fact and links it to its successor; chains are allowed and re-point the link at the newest successor. The `doctor` self-test validates the link graph (`supersede_links` check; broken links warn). The v2→v3 migration is a single additive column — rows without provenance read back as `None` — and superseded rows stop appearing in search results and injected context while remaining inspectable through `facts --include-superseded`.
 
 ### `cards`
 

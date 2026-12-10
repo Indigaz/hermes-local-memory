@@ -135,8 +135,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     search_messages.add_argument("--json", action="store_true", help="Print JSON")
 
+    supersede_fact = sub.add_parser(
+        "supersede-fact",
+        help="Retire an active fact in favor of a newer one (changed-fact provenance)",
+    )
+    supersede_fact.add_argument(
+        "old_fact_id", help="Fact id to retire (active, or already superseded for a chain)"
+    )
+    supersede_fact.add_argument(
+        "new_fact_id", help="Replacement fact id (must be active)"
+    )
+    supersede_fact.add_argument("--json", action="store_true", help="Print JSON")
+
     doctor = sub.add_parser(
-        "doctor", help="Self-test: schema, FTS integrity, identity drift, builtin aliases"
+        "doctor",
+        help="Self-test: schema, FTS integrity, identity drift, supersede links, builtin aliases",
     )
     doctor.add_argument("--json", action="store_true", help="Print JSON")
 
@@ -688,6 +701,20 @@ def main(argv: list[str] | None = None) -> int:
             ),
             as_json=args.json,
         )
+        return 0
+    if args.command == "supersede-fact":
+        try:
+            result = store.supersede_fact(args.old_fact_id, args.new_fact_id)
+        except ValueError as exc:
+            print(f"error: {exc}")
+            return 1
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"superseded {result['superseded']} by {result['superseded_by']} "
+                f"(previous status: {result['previous_status']})"
+            )
         return 0
     if args.command == "doctor":
         result = store.self_test()

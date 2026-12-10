@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 from hermes_local_memory import LocalMemoryStore
+from hermes_local_memory.schema import SCHEMA_VERSION
 from hermes_local_memory.store import MAX_FACT_CHARS
 
 
@@ -301,7 +302,7 @@ def test_initialize_migrates_v1_database(tmp_path: Path) -> None:
         columns = {row[1] for row in conn.execute("pragma table_info(sessions)")}
         assert "reflected_to_message_id" in columns
         row = conn.execute("select value from meta where key = 'schema_version'").fetchone()
-        assert row[0] == "2"
+        assert row[0] == str(SCHEMA_VERSION)
     finally:
         conn.close()
 

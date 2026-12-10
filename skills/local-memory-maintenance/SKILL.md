@@ -1,7 +1,7 @@
 ---
 name: local-memory-maintenance
 description: Product-oriented Hermes Local Memory maintenance runbook for daily autonomous upkeep, scheduled background care, targeted repair, audits, and one-time migration review.
-version: 2.1.0
+version: 2.2.0
 author: Hermes Local Memory contributors
 license: MIT
 metadata:
@@ -242,6 +242,27 @@ Daily-care should run this only when a prior phase shows a small, obvious candid
 2. Promote/supersede/retract only narrow, evidence-backed facts.
 3. Validate with `memory_apply_candidate_review_patch(apply=false)`.
 4. Apply under `autopilot` only when the patch is compact and low-risk.
+
+### Changed facts
+
+Purpose: keep exactly one current value per fact when the world changes.
+
+1. When evidence shows a fact whose value has been replaced (new IP, retired
+   rule, corrected preference), record the new fact first (promote it to
+   active), then retire the old one with provenance:
+   `hermes-local-memory supersede-fact <old_fact_id> <new_fact_id>`, or
+   `LocalMemoryStore.supersede_fact(old_id, new_id)` from Python.
+2. The old fact keeps its row and gains a `superseded_by_fact_id` link; it
+   leaves the active set, so search and context injection surface only the
+   current value. Never delete the old row, and never edit raw messages —
+   supersession is the auditable form of forgetting.
+3. Chains are fine: a fact that was already superseded can be linked to a
+   newer successor. Retraction is final and cannot be superseded.
+4. `doctor` reports superseded counts and warns on broken
+   `superseded_by_fact_id` links (successor row missing).
+5. Do not bulk-supersede. One old -> one new, evidence-backed. Content
+   duplicates are already handled by deterministic maintenance's candidate
+   supersedes.
 
 ### Card review
 

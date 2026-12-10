@@ -12,6 +12,49 @@ from hermes_local_memory.schema import SCHEMA_SQL, SCHEMA_VERSION
 
 MAX_FACT_CHARS = 2000
 
+# Stop words dropped when building FTS MATCH expressions: they match nearly
+# every document, so OR-joining them adds noise rows and dilutes BM25
+# ranking. Adopted from the roborick/hermes-vault-memory bake-off, where
+# keyword search's measured weak spot is paraphrased, stop-word-heavy
+# queries (round 6: vault 30% on paraphrased questions at its own depth).
+_FTS_STOPWORDS = frozenset(
+    [
+        "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can",
+        "could", "did", "do", "does", "for", "from", "had", "has", "have", "how",
+        "i", "if", "in", "into", "is", "it", "its", "of", "on", "or", "our",
+        "over", "should", "so", "than", "that", "the", "their", "them", "then",
+        "there", "these", "they", "this", "to", "under", "up", "was", "we",
+        "were", "what", "when", "where", "which", "who", "whom", "why", "will",
+        "with", "would", "you", "your", "about", "after", "before", "give",
+        "gave", "get", "got", "use", "used", "using", "via", "done", "any",
+        "all", "also", "exactly",
+    ]
+)
+
+_TOKEN_EDGES = "\"'.,;:!?()[]{}#*"
+
+
+def _fts_match_query(query: str) -> str:
+    """Build an FTS5 MATCH expression: quoted content terms, OR-joined.
+
+    Stop words and 1-character tokens are dropped (they match everything and
+    only add BM25 noise); edge punctuation is stripped so ``router.`` still
+    matches ``router``. If every token is a stop word, the raw terms are
+    kept -- a stop-word-only query still returns something, never nothing.
+    """
+    raw = [term for term in query.split() if term.strip()]
+    terms: list[str] = []
+    for term in raw:
+        token = term.strip(_TOKEN_EDGES)
+        if len(token) < 2 or token.lower() in _FTS_STOPWORDS:
+            continue
+        terms.append(token.replace('"', '""'))
+    if not terms:
+        terms = [term.replace('"', '""') for term in raw]
+    if not terms:
+        return '""'
+    return " OR ".join(f'"{term}"' for term in terms)
+
 
 class LocalMemoryStore:
     """SQLite-backed local memory store.
@@ -35,13 +78,26 @@ class LocalMemoryStore:
             )
 
     def _apply_migrations(self, conn: sqlite3.Connection) -> None:
-        """Apply additive migrations for pre-v2 databases (idempotent)."""
-        columns = {
+        """Apply additive migrations for pre-v3 databases (idempotent)."""
+        session_columns = {
             row[1]
             for row in conn.execute("pragma table_info(sessions)").fetchall()
         }
-        if "reflected_to_message_id" not in columns:
+        if "reflected_to_message_id" not in session_columns:
             conn.execute("alter table sessions add column reflected_to_message_id integer")
+        fact_columns = {
+            row[1]
+            for row in conn.execute("pragma table_info(facts)").fetchall()
+        }
+        if "superseded_by_fact_id" not in fact_columns:
+            conn.execute("alter table facts add column superseded_by_fact_id text")
+        conn.execute(
+            """
+            create index if not exists facts_superseded_by_fact_id_idx
+            on facts(superseded_by_fact_id)
+            where superseded_by_fact_id is not null
+            """
+        )
 
     def connect(self, timeout: float = 30.0) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=timeout)
@@ -729,9 +785,8 @@ class LocalMemoryStore:
         observer_peer_id: str | None = None,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
-        # FTS5 syntax is not user-friendly; quote terms and join with OR for MVP robustness.
-        terms = [term.replace('"', '""') for term in query.split() if term.strip()]
-        fts_query = " OR ".join(f'"{term}"' for term in terms) if terms else '""'
+        # Stop-word-filtered, quoted, OR-joined terms (see _fts_match_query).
+        fts_query = _fts_match_query(query)
         with self.transaction() as conn:
             params: list[Any] = [fts_query]
             where_peer = ""
@@ -783,10 +838,8 @@ class LocalMemoryStore:
         when and where each hit occurred and prefer the latest occurrence.
         Results are ordered by bm25 relevance.
         """
-        # Same quoting/OR strategy as search(): FTS5 syntax is not
-        # user-friendly, so plain terms are quoted and OR-joined.
-        terms = [term.replace('"', '""') for term in query.split() if term.strip()]
-        fts_query = " OR ".join(f'"{term}"' for term in terms) if terms else '""'
+        # Same stop-word-filtered quoting/OR strategy as search().
+        fts_query = _fts_match_query(query)
         with self.transaction() as conn:
             params: list[Any] = [fts_query]
             where_filters = ""
@@ -814,6 +867,56 @@ class LocalMemoryStore:
                 params,
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def supersede_fact(self, old_fact_id: str, new_fact_id: str) -> dict[str, Any]:
+        """Retire ``old_fact_id`` in favor of ``new_fact_id``, keeping provenance.
+
+        The old fact keeps its row (auditable history) but leaves the active
+        set, and ``superseded_by_fact_id`` records which fact replaced it.
+        Search and context injection filter on ``status = 'active'``, so only
+        the newest value is ever surfaced -- the changed-fact answer the
+        bake-off showed keyword stores lack ("which fact is current").
+
+        Chains are allowed: a fact that was already superseded can be linked
+        to a newer successor. Raises ``ValueError`` on unknown ids,
+        self-supersession, superseding a retracted fact, or a non-active
+        replacement.
+        """
+        with self.transaction() as conn:
+            old = conn.execute(
+                "select * from facts where id = ?", (old_fact_id,)
+            ).fetchone()
+            if old is None:
+                raise ValueError(f"unknown fact id: {old_fact_id}")
+            new = conn.execute(
+                "select * from facts where id = ?", (new_fact_id,)
+            ).fetchone()
+            if new is None:
+                raise ValueError(f"unknown fact id: {new_fact_id}")
+            if old["id"] == new["id"]:
+                raise ValueError("a fact cannot supersede itself")
+            if old["status"] == "retracted":
+                raise ValueError(f"fact {old_fact_id} is retracted; retraction is final")
+            if new["status"] != "active":
+                raise ValueError(
+                    f"replacement fact {new_fact_id} must be active (status={new['status']})"
+                )
+            previous_status = old["status"]
+            conn.execute(
+                """
+                update facts
+                set status = 'superseded',
+                    superseded_by_fact_id = ?,
+                    updated_at = datetime('now')
+                where id = ?
+                """,
+                (new["id"], old["id"]),
+            )
+        return {
+            "superseded": old["id"],
+            "superseded_by": new["id"],
+            "previous_status": previous_status,
+        }
 
     def detect_identity_drift(self) -> list[dict[str, Any]]:
         """Detect silent identity-drift patterns and return warnings.
@@ -1000,6 +1103,32 @@ class LocalMemoryStore:
                     else "no drift patterns detected"
                 ),
                 "warnings": drift,
+            }
+        )
+
+        with self.transaction() as conn:
+            superseded_count = conn.execute(
+                "select count(*) from facts where status = 'superseded'"
+            ).fetchone()[0]
+            broken_links = conn.execute(
+                """
+                select count(*) from facts f
+                left join facts s on s.id = f.superseded_by_fact_id
+                where f.superseded_by_fact_id is not null and s.id is null
+                """
+            ).fetchone()[0]
+        checks.append(
+            {
+                "check": "supersede_links",
+                "status": "pass" if broken_links == 0 else "warn",
+                "detail": (
+                    f"{superseded_count} superseded fact(s)"
+                    + (
+                        ""
+                        if broken_links == 0
+                        else f", {broken_links} broken link(s) -- successor fact missing"
+                    )
+                ),
             }
         )
 
@@ -1303,9 +1432,14 @@ class LocalMemoryStore:
     def _format_fact_line(fact: dict[str, Any]) -> str:
         evidence = fact.get("evidence_message_ids") or []
         evidence_label = f", evidence={evidence}" if evidence else ""
+        superseded_label = (
+            f", superseded_by={fact['superseded_by_fact_id']}"
+            if fact.get("superseded_by_fact_id")
+            else ""
+        )
         return (
             f"- {fact['content']} "
-            f"(kind={fact['kind']}, source={fact['source']}{evidence_label})"
+            f"(kind={fact['kind']}, source={fact['source']}{evidence_label}{superseded_label})"
         )
 
 

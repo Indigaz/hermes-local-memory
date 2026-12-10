@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- First-class fact supersession with provenance (schema v3): `Store.supersede_fact()` and the `supersede-fact` CLI retire an active fact in favor of a newer one, keeping the old row auditable and linking it via `superseded_by_fact_id`. Search and context injection filter on `status = 'active'`, so only the current value is surfaced — the changed-fact answer the roborick bake-off (rounds 6/7) showed keyword stores lack ("which fact is current"). Migrations are additive and idempotent; v2 databases upgrade in place.
+- `doctor` check `supersede_links`: superseded-fact counts plus a warning on broken successor links.
+- Packaged `local_memory:usage` skill: search-before-answer guidance for chat sessions — exact identifiers live in raw turns, query with keywords not sentences, newest wins on disagreement, cite what you found. Adopted from the vault-memory bake-off's agent-guidance pattern.
+
+### Changed
+
+- FTS query construction (`search`, `search-messages`) drops stop words and 1-character tokens and strips edge punctuation before OR-joining quoted terms, so BM25 ranking is no longer diluted by terms that match every document. Stop-word-only queries fall back to the raw terms (they still return something, never nothing). Pattern adopted from roborick/hermes-vault-memory (round 6: paraphrased, stop-word-heavy queries are keyword search's measured weak spot).
+
 ## v0.5.0
 
 ### Added

@@ -64,6 +64,7 @@ Sessions represent conversation lanes. A Telegram DM, CLI conversation, or group
 - source
 - confidence
 - evidence message IDs
+- the fact that superseded them (when status is `superseded`; schema v3 provenance via `superseded_by_fact_id`)
 
 ### Peer cards
 
@@ -71,7 +72,7 @@ Sessions represent conversation lanes. A Telegram DM, CLI conversation, or group
 
 ### Deterministic search
 
-`memory_search` searches active facts through SQLite FTS5. Fact search is observer-aware: `search_facts(observer_peer_id=...)` returns facts owned by the observer when no subject is given, and cross-peer observation rows when a subject is given.
+`memory_search` searches active facts through SQLite FTS5. Fact search is observer-aware: `search_facts(observer_peer_id=...)` returns facts owned by the observer when no subject is given, and cross-peer observation rows when a subject is given. Query construction drops English stop words and single-character tokens before building FTS5 `OR` matches, so natural-language questions like "what was the router firmware?" match on their content words; queries that are entirely stop words fall back to the raw terms, because FTS5 rejects stop words as bare terms.
 
 `memory_search_messages` searches the raw message history through the same FTS5 machinery (`search_messages(session_id=..., peer_id=..., role=..., limit=...)`). Durable facts cover distilled knowledge; exact identifiers, numbers, and dates only ever stated in conversation live in raw history, and this tool makes them reachable. Results are ranked by FTS relevance and labeled with their session, peer, and role.
 
@@ -136,6 +137,8 @@ Install it from the published package:
 ```bash
 hermes-local-memory install-shim --hermes-home ~/.hermes
 ```
+
+The shim registers two packaged skills: `local-memory-maintenance` (how to run maintenance and consolidation safely) and `local-memory-usage` (deterministic lookup recipes — including `memory_search_messages` for exact identifiers, numbers, and dates — plus the rule that superseded facts are history, not current value).
 
 From a GitHub checkout used for development or unreleased debugging:
 
@@ -330,18 +333,17 @@ The MVP does not call an LLM, delete raw history, or silently mutate memory duri
 
 ### Fact replacement/retraction
 
-The CLI can now add and retract facts:
+The CLI can add, retract, and supersede facts:
 
 ```bash
 hermes-local-memory --db memory.sqlite fact add "..." --peer alice --observer bob
 hermes-local-memory --db memory.sqlite fact retract fact_abc123
+hermes-local-memory --db memory.sqlite supersede-fact fact_old fact_new
 ```
-
-Provider tool support is still add-only; replace/supersede semantics remain planned.
 
 - add: CLI done, provider done through `memory_conclude`
 - retract: CLI done
-- replace/supersede: planned
+- replace/supersede: store + CLI done. `Store.supersede_fact()` retires an active fact and links it to its successor via `superseded_by_fact_id` (schema v3); the superseded fact stays inspectable (`facts --include-superseded`) but leaves search and injected context. The provider tool surface stays add-only by design: supersession is an explicit, inspectable act (CLI or a validated consolidation patch), never an implicit background rewrite. `doctor` validates the link graph via its `supersede_links` check.
 
 ### Summaries
 

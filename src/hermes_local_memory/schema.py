@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 pragma foreign_keys = on;
@@ -102,6 +102,7 @@ create table if not exists facts (
   status text not null default 'active' check (
     status in ('active', 'superseded', 'retracted', 'candidate')
   ),
+  superseded_by_fact_id text,
   source text not null default 'manual',
   evidence_json text not null default '[]',
   created_at text not null default (datetime('now')),
@@ -149,7 +150,7 @@ create table if not exists summaries (
   updated_at text not null default (datetime('now'))
 );
 
-insert or ignore into meta(key, value) values ('schema_version', '2');
+insert or ignore into meta(key, value) values ('schema_version', '3');
 insert or ignore into profiles(id, display_name) values ('default', 'Default');
 
 create index if not exists facts_subject_observer_status_idx
