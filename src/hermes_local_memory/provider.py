@@ -80,6 +80,33 @@ SEARCH_SCHEMA = {
     },
 }
 
+SEARCH_MESSAGES_SCHEMA = {
+    "name": "memory_search_messages",
+    "description": "Full-text search the raw conversation history. Use when exact "
+    "wording, numbers, identifiers, or dates matter and durable facts may have "
+    "paraphrased them away. Hits include session, peer, role, and created_at.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Search query."},
+            "session_id": {
+                "type": "string",
+                "description": "Restrict to one session id. Omit to search all sessions.",
+            },
+            "peer": {
+                "type": "string",
+                "description": "Restrict to messages recorded by this peer alias or id.",
+            },
+            "role": {
+                "type": "string",
+                "description": "Restrict to a role, e.g. 'user' or 'assistant'.",
+            },
+            "limit": {"type": "integer", "description": "Maximum results, default 10."},
+        },
+        "required": ["query"],
+    },
+}
+
 CONTEXT_SCHEMA = {
     "name": "memory_context",
     "description": "Show exactly what local memory context would be injected.",
@@ -459,6 +486,7 @@ class LocalMemoryProvider:
             GET_CARD_SCHEMA,
             SET_CARD_SCHEMA,
             SEARCH_SCHEMA,
+            SEARCH_MESSAGES_SCHEMA,
             CONTEXT_SCHEMA,
             CONCLUDE_SCHEMA,
             CONSOLIDATE_SCHEMA,
@@ -485,6 +513,8 @@ class LocalMemoryProvider:
                 return self._handle_profile_legacy(args)
             if tool_name == "memory_search":
                 return self._handle_search(args)
+            if tool_name == "memory_search_messages":
+                return self._handle_search_messages(args)
             if tool_name == "memory_context":
                 return self._handle_context(args)
             if tool_name == "memory_conclude":
@@ -568,6 +598,27 @@ class LocalMemoryProvider:
             )
         else:
             results = store.search(query, peer_id=peer_id, limit=limit)
+        return self._ok(results=results)
+
+    def _handle_search_messages(self, args: dict[str, Any]) -> str:
+        store = self._require_store()
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return self._error("query is required")
+        # Unlike fact search, there is no default peer: searching raw history
+        # across all sessions and peers is the point.
+        peer_arg = args.get("peer")
+        peer_id = self._resolve_peer_id(peer_arg) if peer_arg else None
+        session_id = str(args.get("session_id") or "").strip() or None
+        role = str(args.get("role") or "").strip() or None
+        limit = int(args.get("limit") or 10)
+        results = store.search_messages(
+            query,
+            session_id=session_id,
+            peer_id=peer_id,
+            role=role,
+            limit=limit,
+        )
         return self._ok(results=results)
 
     def _handle_context(self, args: dict[str, Any]) -> str:

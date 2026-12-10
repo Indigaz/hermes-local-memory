@@ -171,6 +171,7 @@ def test_provider_exposes_memory_tools_and_can_write_profile_card(tmp_path: Path
         "memory_get_card",
         "memory_set_card",
         "memory_search",
+        "memory_search_messages",
         "memory_context",
         "memory_conclude",
         "memory_consolidate",
@@ -435,3 +436,40 @@ def test_memory_conclude_rejects_oversized_content(tmp_path: Path) -> None:
     )
     assert result["success"] is False
     assert "exceeds" in result["error"]
+
+
+def test_search_messages_tool_returns_dated_history_hits(tmp_path: Path) -> None:
+    provider = make_provider(tmp_path)
+    store = provider.store
+    assert store is not None
+    # initialize() already registered session-1; upsert is idempotent.
+    store.upsert_session(
+        "session-1",
+        profile_id="default",
+        platform="telegram",
+        external_id=EXAMPLE_USER_ID,
+        title="Chat With Alice",
+    )
+    peer = store.resolve_peer("telegram:1001")
+    assert peer is not None
+    store.add_message(
+        session_id="session-1",
+        peer_id=peer["id"],
+        role="user",
+        content="The commit hash was 8f3a2c1 and the deploy finished Friday.",
+    )
+
+    result = parse_tool_result(
+        provider.handle_tool_call("memory_search_messages", {"query": "commit hash"})
+    )
+
+    assert result["results"]
+    hit = result["results"][0]
+    assert hit["session_id"] == "session-1"
+    assert hit["created_at"]
+    assert "8f3a2c1" in hit["content"]
+
+    # Empty query is rejected, not silently empty.
+    missing = json.loads(provider.handle_tool_call("memory_search_messages", {"query": "  "}))
+    assert missing["success"] is False
+    provider.shutdown()

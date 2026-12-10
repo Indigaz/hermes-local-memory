@@ -50,6 +50,7 @@ def test_write_plugin_shim_creates_hermes_discoverable_register_function(tmp_pat
         "memory_get_card",
         "memory_set_card",
         "memory_search",
+        "memory_search_messages",
         "memory_context",
         "memory_conclude",
         "memory_consolidate",

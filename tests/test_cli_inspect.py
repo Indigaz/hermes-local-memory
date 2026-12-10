@@ -122,3 +122,46 @@ def test_cli_searches_and_builds_context(tmp_path: Path, capsys) -> None:  # noq
     assert "## Compact peer card" in context_output
     assert "Name: Alice" in context_output
     assert "source=manual" in context_output
+
+
+def test_search_messages_command_shows_dated_history(tmp_path: Path, capsys) -> None:  # noqa: ANN001
+    db_path = tmp_path / "memory.sqlite"
+    store = seed_store(db_path)
+    store.add_message(
+        session_id="telegram-dm-1001",
+        peer_id="alice",
+        role="user",
+        content="Deploy ticket 4711 closed the outage.",
+    )
+
+    rows = json.loads(
+        run_cli(["--db", str(db_path), "search-messages", "ticket", "--json"], capsys)
+    )
+    assert len(rows) == 1
+    assert rows[0]["session_id"] == "telegram-dm-1001"
+    assert rows[0]["peer_id"] == "alice"
+    assert rows[0]["role"] == "user"
+    assert rows[0]["created_at"]
+    assert "4711" in rows[0]["content"]
+
+    # Peer filter resolves aliases.
+    scoped = json.loads(
+        run_cli(
+            [
+                "--db",
+                str(db_path),
+                "search-messages",
+                "ticket",
+                "--peer",
+                "telegram:1001",
+                "--json",
+            ],
+            capsys,
+        )
+    )
+    assert len(scoped) == 1
+
+    # Text mode shows the token and its session for quick human inspection.
+    text = run_cli(["--db", str(db_path), "search-messages", "ticket"], capsys)
+    assert "4711" in text
+    assert "telegram-dm-1001" in text
