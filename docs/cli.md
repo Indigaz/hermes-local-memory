@@ -748,6 +748,28 @@ Suggested cadence: start nightly. High-volume agents can move to every 6 hours o
 
 Both patterns keep scheduling and intelligence in Hermes while Local Memory remains local, deterministic, inspectable, and patch-oriented.
 
+### Search raw messages
+
+`search-messages` searches the raw synced message history through the same FTS5 machinery as fact search. It is for exact identifiers, numbers, and dates that only ever appeared in conversation — durable facts cover distilled knowledge, raw history covers the literal string. Query-first: no message window is ever injected into context.
+
+```bash
+hermes-local-memory --db memory.sqlite search-messages "commit a3f9c21" --limit 5
+hermes-local-memory --db memory.sqlite search-messages --session-id <session-id> --peer <peer> --role user
+```
+
+Options: `--session-id`, `--peer`, `--role`, `--limit` (default 10). Results are labeled with session, peer, role, and timestamp.
+
+### Supersede a fact
+
+`supersede-fact` retires an outdated fact and records provenance (`superseded_by_fact_id`, schema v3). The superseded fact stays in the database and remains inspectable through `facts --include-superseded`, but it stops appearing in search results and injected context. Chains are allowed: superseding an already-superseded fact re-points the link at the newest successor.
+
+```bash
+hermes-local-memory --db memory.sqlite supersede-fact fact_old fact_new
+hermes-local-memory --db memory.sqlite supersede-fact --json fact_old fact_new
+```
+
+`doctor` validates the link graph via its `supersede_links` check (broken links warn).
+
 ## Agent usage pattern
 
 
