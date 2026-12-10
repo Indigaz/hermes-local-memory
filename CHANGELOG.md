@@ -10,7 +10,7 @@
 
 ### Changed
 
-- FTS query construction (`search`, `search-messages`) drops stop words and 1-character tokens and strips edge punctuation before OR-joining quoted terms, so BM25 ranking is no longer diluted by terms that match every document. Stop-word-only queries fall back to the raw terms (they still return something, never nothing). Pattern adopted from roborick/hermes-vault-memory (round 6: paraphrased, stop-word-heavy queries are keyword search's measured weak spot).
+- FTS query construction (`search`, `search-messages`) drops stop words and 1-character tokens and strips edge punctuation before OR-joining quoted terms, so BM25 ranking is no longer diluted by terms that match every document. Stop-word-only queries fall back to the raw terms (they still return something, never nothing). Pattern adopted from roborick/hermes-vault-memory (round 6: reworded questions with no shared wording are keyword search's measured weak spot — "BM25 needs shared words"; function words are the non-discriminative ones that dilute ranking).
 
 ## v0.5.0
 
