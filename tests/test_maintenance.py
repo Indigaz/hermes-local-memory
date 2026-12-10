@@ -78,3 +78,21 @@ def test_maintenance_apply_runs_all_pairs(tmp_path: Path) -> None:
         subject_peer_id="carol",
         observer_peer_id="bob",
     )
+
+
+def test_maintenance_plan_includes_identity_drift_warnings(tmp_path: Path) -> None:
+    store = _maintenance_store(tmp_path)
+
+    # Healthy seeded store: no drift warnings.
+    plan = build_maintenance_plan(store)
+    assert plan["warnings"] == []
+
+    # An empty peer with an alias is a ghost-peer drift pattern.
+    store.upsert_peer("desktop-uid-1000", display_name="uid:1000", kind="human")
+    store.set_alias(
+        "desktop-uid-1000", peer_id="desktop-uid-1000", source="desktop", verified=True
+    )
+
+    plan = build_maintenance_plan(store)
+    checks = {w["check"] for w in plan["warnings"]}
+    assert "ghost_peer" in checks

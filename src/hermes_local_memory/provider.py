@@ -70,6 +70,38 @@ SEARCH_SCHEMA = {
                 "description": "Peer alias or id. Defaults to current user.",
             },
             "limit": {"type": "integer", "description": "Maximum results, default 10."},
+            "include_related": {
+                "type": "boolean",
+                "description": "Also match observer self-facts and facts where the peer "
+                "is the observer. Defaults to false.",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+SEARCH_MESSAGES_SCHEMA = {
+    "name": "memory_search_messages",
+    "description": "Full-text search the raw conversation history. Use when exact "
+    "wording, numbers, identifiers, or dates matter and durable facts may have "
+    "paraphrased them away. Hits include session, peer, role, and created_at.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Search query."},
+            "session_id": {
+                "type": "string",
+                "description": "Restrict to one session id. Omit to search all sessions.",
+            },
+            "peer": {
+                "type": "string",
+                "description": "Restrict to messages recorded by this peer alias or id.",
+            },
+            "role": {
+                "type": "string",
+                "description": "Restrict to a role, e.g. 'user' or 'assistant'.",
+            },
+            "limit": {"type": "integer", "description": "Maximum results, default 10."},
         },
         "required": ["query"],
     },
@@ -393,8 +425,18 @@ class LocalMemoryProvider:
                 source=self.platform,
                 verified=True,
             )
-        self.store.set_alias("user", peer_id=self.user_peer_id, source="builtin", verified=True)
-        self.store.set_alias("ai", peer_id=self.assistant_peer_id, source="builtin", verified=True)
+        # Built-in aliases are first-write-wins: with multiple sessions/users
+        # sharing one DB, re-setting them on every initialize() made the
+        # global 'user' alias churn between sessions.
+        if self.store.get_alias("user") is None:
+            self.store.set_alias("user", peer_id=self.user_peer_id, source="builtin", verified=True)
+        if self.store.get_alias("ai") is None:
+            self.store.set_alias(
+                "ai",
+                peer_id=self.assistant_peer_id,
+                source="builtin",
+                verified=True,
+            )
         self.store.upsert_session(
             session_id,
             profile_id="default",
@@ -444,6 +486,7 @@ class LocalMemoryProvider:
             GET_CARD_SCHEMA,
             SET_CARD_SCHEMA,
             SEARCH_SCHEMA,
+            SEARCH_MESSAGES_SCHEMA,
             CONTEXT_SCHEMA,
             CONCLUDE_SCHEMA,
             CONSOLIDATE_SCHEMA,
@@ -470,6 +513,8 @@ class LocalMemoryProvider:
                 return self._handle_profile_legacy(args)
             if tool_name == "memory_search":
                 return self._handle_search(args)
+            if tool_name == "memory_search_messages":
+                return self._handle_search_messages(args)
             if tool_name == "memory_context":
                 return self._handle_context(args)
             if tool_name == "memory_conclude":
@@ -543,7 +588,38 @@ class LocalMemoryProvider:
             return self._error("query is required")
         peer_id = self._resolve_peer_id(args.get("peer"))
         limit = int(args.get("limit") or 10)
-        return self._ok(results=store.search(query, peer_id=peer_id, limit=limit))
+        include_related = bool(args.get("include_related", False))
+        if include_related:
+            results = store.search(
+                query,
+                peer_id=peer_id,
+                observer_peer_id=self.assistant_peer_id,
+                limit=limit,
+            )
+        else:
+            results = store.search(query, peer_id=peer_id, limit=limit)
+        return self._ok(results=results)
+
+    def _handle_search_messages(self, args: dict[str, Any]) -> str:
+        store = self._require_store()
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return self._error("query is required")
+        # Unlike fact search, there is no default peer: searching raw history
+        # across all sessions and peers is the point.
+        peer_arg = args.get("peer")
+        peer_id = self._resolve_peer_id(peer_arg) if peer_arg else None
+        session_id = str(args.get("session_id") or "").strip() or None
+        role = str(args.get("role") or "").strip() or None
+        limit = int(args.get("limit") or 10)
+        results = store.search_messages(
+            query,
+            session_id=session_id,
+            peer_id=peer_id,
+            role=role,
+            limit=limit,
+        )
+        return self._ok(results=results)
 
     def _handle_context(self, args: dict[str, Any]) -> str:
         query = str(args.get("query") or "").strip() or None
@@ -713,20 +789,34 @@ class LocalMemoryProvider:
         )
         return self._ok(result=result)
 
-    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
+    def sync_turn(
+        self,
+        user_content: str,
+        assistant_content: str,
+        *,
+        session_id: str = "",
+        turn_id: str | None = None,
+    ) -> None:
         store = self._require_store()
         sid = session_id or self.session_id
+        # With a turn_id, re-syncing the same turn (retry after a crash) is a
+        # no-op via the source_message_id unique index, so raw history can no
+        # longer be duplicated by Hermes retries.
+        user_source = f"turn:{sid}:{turn_id}:user" if turn_id is not None else None
+        assistant_source = f"turn:{sid}:{turn_id}:assistant" if turn_id is not None else None
         user_msg = store.add_message(
             session_id=sid,
             peer_id=self.user_peer_id,
             role="user",
             content=user_content,
+            source_message_id=user_source,
         )
         store.add_message(
             session_id=sid,
             peer_id=self.assistant_peer_id,
             role="assistant",
             content=assistant_content,
+            source_message_id=assistant_source,
         )
         self._last_user_message_ids = [int(user_msg["id"])]
 

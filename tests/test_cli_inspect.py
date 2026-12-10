@@ -122,3 +122,84 @@ def test_cli_searches_and_builds_context(tmp_path: Path, capsys) -> None:  # noq
     assert "## Compact peer card" in context_output
     assert "Name: Alice" in context_output
     assert "source=manual" in context_output
+
+
+def test_search_messages_command_shows_dated_history(tmp_path: Path, capsys) -> None:  # noqa: ANN001
+    db_path = tmp_path / "memory.sqlite"
+    store = seed_store(db_path)
+    store.add_message(
+        session_id="telegram-dm-1001",
+        peer_id="alice",
+        role="user",
+        content="Deploy ticket 4711 closed the outage.",
+    )
+
+    rows = json.loads(
+        run_cli(["--db", str(db_path), "search-messages", "ticket", "--json"], capsys)
+    )
+    assert len(rows) == 1
+    assert rows[0]["session_id"] == "telegram-dm-1001"
+    assert rows[0]["peer_id"] == "alice"
+    assert rows[0]["role"] == "user"
+    assert rows[0]["created_at"]
+    assert "4711" in rows[0]["content"]
+
+    # Peer filter resolves aliases.
+    scoped = json.loads(
+        run_cli(
+            [
+                "--db",
+                str(db_path),
+                "search-messages",
+                "ticket",
+                "--peer",
+                "telegram:1001",
+                "--json",
+            ],
+            capsys,
+        )
+    )
+    assert len(scoped) == 1
+
+    # Text mode shows the token and its session for quick human inspection.
+    text = run_cli(["--db", str(db_path), "search-messages", "ticket"], capsys)
+    assert "4711" in text
+    assert "telegram-dm-1001" in text
+
+
+def test_doctor_command_reports_ok_on_clean_db(tmp_path: Path, capsys) -> None:  # noqa: ANN001
+    db_path = tmp_path / "memory.sqlite"
+    seed_store(db_path)
+
+    output = run_cli(["--db", str(db_path), "doctor"], capsys)
+    assert "doctor: OK" in output
+    assert "[PASS] schema_version" in output
+    assert "[PASS] fts_integrity" in output
+
+
+def test_doctor_and_rebuild_index_close_fts_gap(tmp_path: Path, capsys) -> None:  # noqa: ANN001
+    from hermes_local_memory.schema import SCHEMA_SQL
+
+    db_path = tmp_path / "memory.sqlite"
+    store = seed_store(db_path)
+
+    # Simulate index loss (corruption / partial restore): base rows exist,
+    # the FTS index does not know about them.
+    with store.transaction() as conn:
+        conn.execute("drop table messages_fts")
+        conn.execute("drop table facts_fts")
+        conn.executescript(SCHEMA_SQL)
+
+    # Doctor fails loudly (exit 1) while the index is gapped.
+    assert main(["--db", str(db_path), "doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "FAILURES PRESENT" in out
+    assert "rebuild-index" in out
+
+    # Rebuild closes the gap; doctor passes again.
+    assert main(["--db", str(db_path), "rebuild-index"]) == 0
+    out = capsys.readouterr().out
+    assert "healthy" in out
+
+    assert main(["--db", str(db_path), "doctor"]) == 0
+    capsys.readouterr()

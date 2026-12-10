@@ -3,10 +3,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from hermes_local_memory.schema import SCHEMA_SQL
+from hermes_local_memory.schema import SCHEMA_SQL, SCHEMA_VERSION
+
+MAX_FACT_CHARS = 2000
 
 
 class LocalMemoryStore:
@@ -22,14 +26,42 @@ class LocalMemoryStore:
 
     def initialize(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as conn:
+        with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._apply_migrations(conn)
+            conn.execute(
+                "update meta set value = ? where key = 'schema_version'",
+                (str(SCHEMA_VERSION),),
+            )
 
-    def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+    def _apply_migrations(self, conn: sqlite3.Connection) -> None:
+        """Apply additive migrations for pre-v2 databases (idempotent)."""
+        columns = {
+            row[1]
+            for row in conn.execute("pragma table_info(sessions)").fetchall()
+        }
+        if "reflected_to_message_id" not in columns:
+            conn.execute("alter table sessions add column reflected_to_message_id integer")
+
+    def connect(self, timeout: float = 30.0) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=timeout)
         conn.row_factory = sqlite3.Row
         conn.execute("pragma foreign_keys = on")
+        conn.execute("pragma synchronous = normal")
         return conn
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Open a short-lived connection, commit/rollback, and always close."""
+        conn = self.connect()
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -44,7 +76,7 @@ class LocalMemoryStore:
         return f"{prefix}_{uuid.uuid4().hex[:16]}"
 
     def get_profile(self, profile_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             row = conn.execute("select * from profiles where id = ?", (profile_id,)).fetchone()
             return self._row_to_dict(row)
 
@@ -56,7 +88,7 @@ class LocalMemoryStore:
         kind: str,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             conn.execute(
                 """
                 insert into peers(id, display_name, kind, metadata_json)
@@ -81,7 +113,7 @@ class LocalMemoryStore:
         confidence: float = 1.0,
         verified: bool = False,
     ) -> dict[str, Any]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             conn.execute(
                 """
                 insert into peer_aliases(alias, peer_id, source, confidence, verified)
@@ -98,8 +130,13 @@ class LocalMemoryStore:
             assert row is not None
             return dict(row)
 
+    def get_alias(self, alias: str) -> dict[str, Any] | None:
+        with self.transaction() as conn:
+            row = conn.execute("select * from peer_aliases where alias = ?", (alias,)).fetchone()
+            return self._row_to_dict(row)
+
     def resolve_peer(self, peer_or_alias: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             row = conn.execute("select * from peers where id = ?", (peer_or_alias,)).fetchone()
             if row is not None:
                 return dict(row)
@@ -128,7 +165,7 @@ class LocalMemoryStore:
                 "target_peer_id": target_peer_id,
                 "deleted": False,
             }
-        with self.connect() as conn:
+        with self.transaction() as conn:
             source_peer = conn.execute(
                 "select * from peers where id = ?",
                 (source_peer_id,),
@@ -200,6 +237,70 @@ class LocalMemoryStore:
                 "update facts set observer_peer_id = ? where observer_peer_id = ?",
                 (target_peer_id, source_peer_id),
             )
+            cards_touched = 0
+            card_lines_added = 0
+            source_cards = conn.execute(
+                """
+                select subject_peer_id, observer_peer_id, scope, scope_id, content_json
+                from cards
+                where subject_peer_id = ? or observer_peer_id = ?
+                """,
+                (source_peer_id, source_peer_id),
+            ).fetchall()
+            for card_row in source_cards:
+                target_subject = (
+                    target_peer_id
+                    if card_row["subject_peer_id"] == source_peer_id
+                    else card_row["subject_peer_id"]
+                )
+                target_observer = (
+                    target_peer_id
+                    if card_row["observer_peer_id"] == source_peer_id
+                    else card_row["observer_peer_id"]
+                )
+                existing_row = conn.execute(
+                    """
+                    select content_json from cards
+                    where subject_peer_id = ? and observer_peer_id = ?
+                      and scope = ? and scope_id = ?
+                    """,
+                    (
+                        target_subject,
+                        target_observer,
+                        card_row["scope"],
+                        card_row["scope_id"],
+                    ),
+                ).fetchone()
+                existing_items: list[str] = (
+                    json.loads(existing_row["content_json"] or "[]")
+                    if existing_row is not None
+                    else []
+                )
+                source_items: list[str] = json.loads(card_row["content_json"] or "[]")
+                merged_items = [*existing_items]
+                for item in source_items:
+                    if item not in merged_items:
+                        merged_items.append(item)
+                card_lines_added += len(merged_items) - len(existing_items)
+                conn.execute(
+                    """
+                    insert into cards(
+                      subject_peer_id, observer_peer_id, scope, scope_id, content_json
+                    ) values (?, ?, ?, ?, ?)
+                    on conflict(subject_peer_id, observer_peer_id, scope, scope_id)
+                    do update set
+                      content_json = excluded.content_json,
+                      updated_at = datetime('now')
+                    """,
+                    (
+                        target_subject,
+                        target_observer,
+                        card_row["scope"],
+                        card_row["scope_id"],
+                        self._json(merged_items),
+                    ),
+                )
+                cards_touched += 1
             conn.execute(
                 "delete from cards where subject_peer_id = ? or observer_peer_id = ?",
                 (source_peer_id, source_peer_id),
@@ -224,7 +325,29 @@ class LocalMemoryStore:
                 "deleted": True,
                 "source_alias_added": keep_source_alias,
                 "moved": counts,
+                "cards_touched": cards_touched,
+                "card_lines_added": card_lines_added,
             }
+
+    def update_peer_metadata(
+        self,
+        peer_id: str,
+        updates: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Merge key/value updates into a peer's metadata_json (raises if unknown)."""
+        with self.transaction() as conn:
+            row = conn.execute("select * from peers where id = ?", (peer_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"peer not found: {peer_id}")
+            metadata: dict[str, Any] = json.loads(row["metadata_json"] or "{}")
+            metadata.update(updates)
+            conn.execute(
+                "update peers set metadata_json = ? where id = ?",
+                (self._json(metadata), peer_id),
+            )
+            fresh = conn.execute("select * from peers where id = ?", (peer_id,)).fetchone()
+            assert fresh is not None
+            return dict(fresh)
 
     def upsert_session(
         self,
@@ -237,7 +360,7 @@ class LocalMemoryStore:
         scope: str = "private",
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             conn.execute(
                 "insert or ignore into profiles(id, display_name) values (?, ?)",
                 (profile_id, profile_id.title()),
@@ -270,6 +393,30 @@ class LocalMemoryStore:
             assert row is not None
             return dict(row)
 
+    def set_session_reflected_to(self, session_id: str, message_id: int) -> None:
+        """Advance the session's reflection checkpoint monotonically."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                update sessions
+                set reflected_to_message_id = max(coalesce(reflected_to_message_id, 0), ?),
+                    updated_at = datetime('now')
+                where id = ?
+                """,
+                (message_id, session_id),
+            )
+
+    def session_reflected_to(self, session_id: str) -> int:
+        with self.transaction() as conn:
+            row = conn.execute(
+                """
+                select coalesce(reflected_to_message_id, 0) as reflected_to
+                from sessions where id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            return int(row["reflected_to"]) if row is not None else 0
+
     def add_message(
         self,
         *,
@@ -280,7 +427,7 @@ class LocalMemoryStore:
         source_message_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             conn.execute(
                 """
                 insert or ignore into session_peers(session_id, peer_id, role)
@@ -290,13 +437,24 @@ class LocalMemoryStore:
             )
             cur = conn.execute(
                 """
-                insert into messages(
+                insert or ignore into messages(
                   session_id, peer_id, role, content, source_message_id, metadata_json
                 ) values (?, ?, ?, ?, ?, ?)
                 """,
                 (session_id, peer_id, role, content, source_message_id, self._json(metadata or {})),
             )
-            row = conn.execute("select * from messages where id = ?", (cur.lastrowid,)).fetchone()
+            if cur.lastrowid is not None and cur.lastrowid > 0:
+                row = conn.execute(
+                    "select * from messages where id = ?",
+                    (cur.lastrowid,),
+                ).fetchone()
+            else:
+                # Duplicate source_message_id (e.g. a retried turn sync):
+                # return the existing row so callers can rely on idempotency.
+                row = conn.execute(
+                    "select * from messages where source_message_id = ? and session_id = ?",
+                    (source_message_id, session_id),
+                ).fetchone()
             assert row is not None
             return dict(row)
 
@@ -315,9 +473,14 @@ class LocalMemoryStore:
         evidence_message_ids: list[int] | None = None,
         fact_id: str | None = None,
     ) -> dict[str, Any]:
+        if len(content) > MAX_FACT_CHARS:
+            raise ValueError(
+                f"fact content exceeds {MAX_FACT_CHARS} characters ({len(content)}); "
+                "split it into shorter facts"
+            )
         fact_id = fact_id or self._new_id("fact")
         evidence = evidence_message_ids or []
-        with self.connect() as conn:
+        with self.transaction() as conn:
             conn.execute(
                 """
                 insert into facts(
@@ -349,12 +512,12 @@ class LocalMemoryStore:
         return data
 
     def get_fact(self, fact_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             row = conn.execute("select * from facts where id = ?", (fact_id,)).fetchone()
             return self._hydrate_fact(row) if row is not None else None
 
     def update_fact_status(self, fact_id: str, status: str) -> dict[str, Any]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             conn.execute(
                 """
                 update facts
@@ -369,29 +532,29 @@ class LocalMemoryStore:
             return self._hydrate_fact(row)
 
     def list_peers(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute(
                 "select * from peers order by display_name collate nocase, id"
             ).fetchall()
             return [dict(row) for row in rows]
 
     def list_aliases(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute("select * from peer_aliases order by alias").fetchall()
             return [dict(row) for row in rows]
 
     def list_sessions(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute("select * from sessions order by updated_at desc, id").fetchall()
             return [dict(row) for row in rows]
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             row = conn.execute("select * from sessions where id = ?", (session_id,)).fetchone()
             return self._row_to_dict(row)
 
     def list_session_participants(self, session_id: str) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute(
                 """
                 select sp.session_id, sp.peer_id, sp.role, p.display_name, p.kind
@@ -421,7 +584,7 @@ class LocalMemoryStore:
             params.append(observer_peer_id)
         where = f"where {' and '.join(clauses)}" if clauses else ""
         params.append(limit)
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute(
                 f"""
                 select * from cards
@@ -444,6 +607,7 @@ class LocalMemoryStore:
         session_id: str | None = None,
         peer_id: str | None = None,
         limit: int = 50,
+        tail: bool = False,
     ) -> list[dict[str, Any]]:
         clauses = []
         params: list[Any] = []
@@ -455,12 +619,12 @@ class LocalMemoryStore:
             params.append(peer_id)
         where = f"where {' and '.join(clauses)}" if clauses else ""
         params.append(limit)
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute(
                 f"""
                 select * from messages
                 {where}
-                order by id asc
+                order by id {'desc' if tail else 'asc'}
                 limit ?
                 """,
                 params,
@@ -474,7 +638,7 @@ class LocalMemoryStore:
         after_message_id: int = 0,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute(
                 """
                 select * from messages
@@ -487,7 +651,7 @@ class LocalMemoryStore:
             return [dict(row) for row in rows]
 
     def count_messages_after(self, *, session_id: str, after_message_id: int = 0) -> int:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             row = conn.execute(
                 """
                 select count(*) as count
@@ -519,7 +683,7 @@ class LocalMemoryStore:
             params.append(status)
         where = f"where {' and '.join(clauses)}" if clauses else ""
         params.append(limit)
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute(
                 f"""
                 select * from facts
@@ -531,20 +695,59 @@ class LocalMemoryStore:
             ).fetchall()
             return [self._hydrate_fact(row) for row in rows]
 
+    def count_facts(
+        self,
+        *,
+        peer_id: str | None = None,
+        observer_peer_id: str | None = None,
+        status: str | None = None,
+    ) -> int:
+        clauses = []
+        params: list[Any] = []
+        if peer_id:
+            clauses.append("subject_peer_id = ?")
+            params.append(peer_id)
+        if observer_peer_id:
+            clauses.append("observer_peer_id = ?")
+            params.append(observer_peer_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"where {' and '.join(clauses)}" if clauses else ""
+        with self.transaction() as conn:
+            row = conn.execute(
+                f"select count(*) as count from facts {where}",
+                params,
+            ).fetchone()
+            return int(row["count"]) if row is not None else 0
+
     def search(
         self,
         query: str,
         *,
         peer_id: str | None = None,
+        observer_peer_id: str | None = None,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
         # FTS5 syntax is not user-friendly; quote terms and join with OR for MVP robustness.
         terms = [term.replace('"', '""') for term in query.split() if term.strip()]
         fts_query = " OR ".join(f'"{term}"' for term in terms) if terms else '""'
-        with self.connect() as conn:
+        with self.transaction() as conn:
             params: list[Any] = [fts_query]
             where_peer = ""
-            if peer_id:
+            if observer_peer_id is not None:
+                # Observer-scoped search: facts recorded by this observer, about
+                # the given peer or about the observer itself (self-facts).
+                if peer_id:
+                    where_peer = (
+                        "and f.observer_peer_id = ? "
+                        "and (f.subject_peer_id = ? or f.subject_peer_id = ?)"
+                    )
+                    params.extend([observer_peer_id, peer_id, observer_peer_id])
+                else:
+                    where_peer = "and f.observer_peer_id = ?"
+                    params.append(observer_peer_id)
+            elif peer_id:
                 where_peer = "and f.subject_peer_id = ?"
                 params.append(peer_id)
             params.append(limit)
@@ -563,8 +766,269 @@ class LocalMemoryStore:
             ).fetchall()
             return [self._hydrate_fact(row) for row in rows]
 
+    def search_messages(
+        self,
+        query: str,
+        *,
+        session_id: str | None = None,
+        peer_id: str | None = None,
+        role: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Full-text search over the raw message history (messages_fts).
+
+        Raw history is the durable ground truth; facts are a distilled view
+        of it that can paraphrase away exact identifiers, numbers, and dates.
+        Hits carry session, peer, role, and created_at so callers can see
+        when and where each hit occurred and prefer the latest occurrence.
+        Results are ordered by bm25 relevance.
+        """
+        # Same quoting/OR strategy as search(): FTS5 syntax is not
+        # user-friendly, so plain terms are quoted and OR-joined.
+        terms = [term.replace('"', '""') for term in query.split() if term.strip()]
+        fts_query = " OR ".join(f'"{term}"' for term in terms) if terms else '""'
+        with self.transaction() as conn:
+            params: list[Any] = [fts_query]
+            where_filters = ""
+            if session_id is not None:
+                where_filters += " and m.session_id = ?"
+                params.append(session_id)
+            if peer_id is not None:
+                where_filters += " and m.peer_id = ?"
+                params.append(peer_id)
+            if role is not None:
+                where_filters += " and m.role = ?"
+                params.append(role)
+            params.append(limit)
+            rows = conn.execute(
+                f"""
+                select m.id, m.session_id, m.peer_id, m.role, m.content,
+                       m.created_at, m.source_message_id
+                from messages_fts x
+                join messages m on m.id = x.rowid
+                where messages_fts match ?
+                {where_filters}
+                order by bm25(messages_fts)
+                limit ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def detect_identity_drift(self) -> list[dict[str, Any]]:
+        """Detect silent identity-drift patterns and return warnings.
+
+        Identity drift happens when runtime surfaces register new peer ids
+        (e.g. tui-uid-1000, desktop-uid-1000) while the real memory lives
+        under another peer. The agent then sees an empty context block with
+        no error — the failure mode is silent. These checks make it loud.
+
+        A peer "has memory" when it appears in any role: facts as subject or
+        observer, cards as subject or observer, or messages it authored.
+        """
+        warnings: list[dict[str, Any]] = []
+        with self.transaction() as conn:
+            peers = [row["id"] for row in conn.execute("select id from peers").fetchall()]
+            aliases = [
+                (row["alias"], row["peer_id"])
+                for row in conn.execute("select alias, peer_id from peer_aliases").fetchall()
+            ]
+            memory: dict[str, dict[str, int]] = {}
+            for pid in peers:
+                memory[pid] = {
+                    "facts_subject": conn.execute(
+                        "select count(*) from facts where subject_peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                    "facts_observer": conn.execute(
+                        "select count(*) from facts where observer_peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                    "cards_subject": conn.execute(
+                        "select count(*) from cards where subject_peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                    "cards_observer": conn.execute(
+                        "select count(*) from cards where observer_peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                    "messages": conn.execute(
+                        "select count(*) from messages where peer_id = ?", (pid,)
+                    ).fetchone()[0],
+                }
+
+            # Check 1: the builtin human entry alias resolves to a peer with
+            # no subject-role memory — context injection renders empty.
+            # ('ai' is excluded: an AI peer legitimately holds memory only
+            # in the observer role.)
+            for alias_name, peer_id in aliases:
+                if alias_name == "user":
+                    counts = memory.get(peer_id)
+                    if (
+                        counts is not None
+                        and counts["facts_subject"] == 0
+                        and counts["cards_subject"] == 0
+                    ):
+                        # Only drift when the memory actually lives elsewhere:
+                        # a brand-new user with no facts/cards yet is normal.
+                        holders = [
+                            pid
+                            for pid in peers
+                            if pid != peer_id
+                            and (
+                                memory[pid]["facts_subject"]
+                                or memory[pid]["cards_subject"]
+                            )
+                        ]
+                        if not holders:
+                            continue
+                        warnings.append(
+                            {
+                                "check": "builtin_alias_empty_peer",
+                                "severity": "warn",
+                                "detail": (
+                                    f"alias 'user' resolves to peer '{peer_id}' which has "
+                                    "no facts or cards; context injection will render empty"
+                                ),
+                                "suggestion": (
+                                    "point 'user' at the peer holding the memory (set_alias) "
+                                    "or merge the empty peer (merge_peer)"
+                                ),
+                            }
+                        )
+
+            # Check 2: ghost peers — zero memory in every role, yet aliases
+            # point at them. Typical runtime identity fragments.
+            alias_targets: dict[str, list[str]] = {}
+            for alias_name, peer_id in aliases:
+                alias_targets.setdefault(peer_id, []).append(alias_name)
+            for pid in peers:
+                counts = memory[pid]
+                has_memory = any(counts.values())
+                if not has_memory and pid in alias_targets:
+                    warnings.append(
+                        {
+                            "check": "ghost_peer",
+                            "severity": "warn",
+                            "detail": (
+                                f"peer '{pid}' has aliases {alias_targets[pid]} but no "
+                                "facts, cards, or messages in any role"
+                            ),
+                            "suggestion": (
+                                "likely a runtime identity fragment; merge into the peer "
+                                "holding the memory (merge_peer with keep_source_alias=True)"
+                            ),
+                        }
+                    )
+        return warnings
+
+    def fts_status(self) -> dict[str, Any]:
+        """Compare base-table row counts against their FTS indexes.
+
+        A nonzero gap means the FTS index is out of sync with the base
+        tables (e.g. an index lost to corruption, or a partial restore);
+        search would silently miss those rows until rebuild-index runs.
+
+        NOTE: plain SELECTs on an external-content FTS5 table proxy to the
+        content table, so count(*) on the fts table cannot see index state.
+        The *_docsize shadow tables hold one row per indexed document and
+        are the only reliable index-side counter.
+        """
+        with self.transaction() as conn:
+            messages = conn.execute("select count(*) from messages").fetchone()[0]
+            messages_fts = conn.execute(
+                "select count(*) from messages_fts_docsize"
+            ).fetchone()[0]
+            facts = conn.execute("select count(*) from facts").fetchone()[0]
+            facts_fts = conn.execute(
+                "select count(*) from facts_fts_docsize"
+            ).fetchone()[0]
+        return {
+            "messages": messages,
+            "messages_fts": messages_fts,
+            "messages_gap": messages - messages_fts,
+            "facts": facts,
+            "facts_fts": facts_fts,
+            "facts_gap": facts - facts_fts,
+            "healthy": messages == messages_fts and facts == facts_fts,
+        }
+
+    def rebuild_fts(self) -> dict[str, Any]:
+        """Rebuild both FTS indexes from their base tables; returns status."""
+        with self.transaction() as conn:
+            conn.execute("insert into messages_fts(messages_fts) values('rebuild')")
+            conn.execute("insert into facts_fts(facts_fts) values('rebuild')")
+        return self.fts_status()
+
+    def self_test(self) -> dict[str, Any]:
+        """Offline read-only health check: schema, indexes, identity.
+
+        Returns {"ok": bool, "checks": [...]}. ok is False only for hard
+        failures (schema version mismatch, FTS gap); drift is a warning.
+        """
+        checks: list[dict[str, Any]] = []
+        with self.transaction() as conn:
+            row = conn.execute(
+                "select value from meta where key = 'schema_version'"
+            ).fetchone()
+            stored = row["value"] if row is not None else None
+        checks.append(
+            {
+                "check": "schema_version",
+                "status": "pass" if stored == str(SCHEMA_VERSION) else "fail",
+                "detail": f"stored={stored} expected={SCHEMA_VERSION}",
+            }
+        )
+
+        fts = self.fts_status()
+        checks.append(
+            {
+                "check": "fts_integrity",
+                "status": "pass" if fts["healthy"] else "fail",
+                "detail": (
+                    f"messages {fts['messages']}/{fts['messages_fts']}, "
+                    f"facts {fts['facts']}/{fts['facts_fts']}"
+                    + ("" if fts["healthy"] else " — run rebuild-index")
+                ),
+            }
+        )
+
+        drift = self.detect_identity_drift()
+        checks.append(
+            {
+                "check": "identity_drift",
+                "status": "pass" if not drift else "warn",
+                "detail": (
+                    "; ".join(w["detail"] for w in drift)
+                    if drift
+                    else "no drift patterns detected"
+                ),
+                "warnings": drift,
+            }
+        )
+
+        with self.transaction() as conn:
+            builtin = {
+                row["alias"]: row["peer_id"]
+                for row in conn.execute(
+                    "select alias, peer_id from peer_aliases where alias in ('user', 'ai')"
+                ).fetchall()
+            }
+        for name in ("user", "ai"):
+            target = builtin.get(name)
+            # Missing builtin aliases are a warning, not a failure: a fresh
+            # store legitimately has none until the first conversation. The
+            # dangerous case (alias exists but points at an empty peer) is
+            # covered by detect_identity_drift.
+            checks.append(
+                {
+                    "check": f"builtin_alias:{name}",
+                    "status": "pass" if target else "warn",
+                    "detail": f"resolves to {target}" if target else "missing (not yet set)",
+                }
+            )
+
+        ok = not any(c["status"] == "fail" for c in checks)
+        return {"ok": ok, "checks": checks}
+
     def message_exists_by_source_id(self, source_message_id: str) -> bool:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             row = conn.execute(
                 "select 1 from messages where source_message_id = ? limit 1",
                 (source_message_id,),
@@ -583,7 +1047,7 @@ class LocalMemoryStore:
         scope: str = "global",
         scope_id: str = "",
     ) -> dict[str, Any]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             conn.execute(
                 """
                 insert into cards(subject_peer_id, observer_peer_id, scope, scope_id, content_json)
@@ -614,7 +1078,7 @@ class LocalMemoryStore:
         scope: str = "global",
         scope_id: str = "",
     ) -> list[str]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             row = conn.execute(
                 """
                 select content_json from cards
@@ -638,7 +1102,7 @@ class LocalMemoryStore:
         summary_id: str | None = None,
     ) -> dict[str, Any]:
         summary_id = summary_id or self._new_id("summary")
-        with self.connect() as conn:
+        with self.transaction() as conn:
             conn.execute(
                 """
                 insert into summaries(
@@ -677,7 +1141,7 @@ class LocalMemoryStore:
             params.append(scope_id)
         where = f"where {' and '.join(clauses)}" if clauses else ""
         params.append(limit)
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute(
                 f"""
                 select * from summaries
@@ -690,7 +1154,7 @@ class LocalMemoryStore:
             return [dict(row) for row in rows]
 
     def last_summary_to_message_id(self, *, scope: str, scope_id: str) -> int | None:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             row = conn.execute(
                 """
                 select max(covered_to_message_id) as last_id
@@ -712,8 +1176,10 @@ class LocalMemoryStore:
         query: str | None = None,
         max_facts: int = 8,
     ) -> str:
-        subject = self.resolve_peer(subject_peer_id)
-        observer = self.resolve_peer(observer_peer_id)
+        subject_row = self.resolve_peer(subject_peer_id)
+        observer_row = self.resolve_peer(observer_peer_id)
+        subject_peer_id = subject_row["id"] if subject_row is not None else subject_peer_id
+        observer_peer_id = observer_row["id"] if observer_row is not None else observer_peer_id
         session = self.get_session(session_id) if session_id else None
         aliases = self._aliases_for_peer(subject_peer_id)
         card = self.get_card(subject_peer_id=subject_peer_id, observer_peer_id=observer_peer_id)
@@ -722,17 +1188,27 @@ class LocalMemoryStore:
             observer_peer_id=observer_peer_id,
             limit=max_facts,
         )
-        retrieved = self.search(query, peer_id=subject_peer_id, limit=max_facts) if query else []
+        retrieved = (
+            self.search(
+                query,
+                peer_id=subject_peer_id,
+                observer_peer_id=observer_peer_id,
+                limit=max_facts,
+            )
+            if query
+            else []
+        )
         retrieved = [
             fact
             for fact in retrieved
             if fact["observer_peer_id"] == observer_peer_id
+            and fact["subject_peer_id"] in {subject_peer_id, observer_peer_id}
             and fact["id"] not in {item["id"] for item in durable_facts}
         ]
         summary = self._latest_session_summary(session_id) if session_id else None
 
-        subject_name = subject["display_name"] if subject else subject_peer_id
-        observer_name = observer["display_name"] if observer else observer_peer_id
+        subject_name = subject_row["display_name"] if subject_row else subject_peer_id
+        observer_name = observer_row["display_name"] if observer_row else observer_peer_id
         lines = ["# Local Memory", ""]
         lines.extend(
             [
@@ -779,7 +1255,7 @@ class LocalMemoryStore:
         return "\n".join(lines).strip()
 
     def _aliases_for_peer(self, peer_id: str) -> list[str]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute(
                 """
                 select alias
@@ -798,7 +1274,7 @@ class LocalMemoryStore:
         observer_peer_id: str,
         limit: int,
     ) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             rows = conn.execute(
                 """
                 select * from facts
@@ -811,7 +1287,7 @@ class LocalMemoryStore:
             return [self._hydrate_fact(row) for row in rows]
 
     def _latest_session_summary(self, session_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.transaction() as conn:
             row = conn.execute(
                 """
                 select * from summaries

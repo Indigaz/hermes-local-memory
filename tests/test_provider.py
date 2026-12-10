@@ -171,6 +171,7 @@ def test_provider_exposes_memory_tools_and_can_write_profile_card(tmp_path: Path
         "memory_get_card",
         "memory_set_card",
         "memory_search",
+        "memory_search_messages",
         "memory_context",
         "memory_conclude",
         "memory_consolidate",
@@ -354,3 +355,121 @@ def test_provider_exposes_all_pairs_and_reflection_maintenance_tools(tmp_path: P
     assert maintenance["plan"]["mode"] == "dry-run"
     assert maintenance["plan"]["counts"]["pairs"] == 1
     assert maintenance["plan"]["counts"]["candidate_promotions"] == 1
+
+
+def test_sync_turn_with_turn_id_is_idempotent(tmp_path: Path) -> None:
+    provider = make_provider(tmp_path)
+    store = provider.store
+    assert store is not None
+    provider.sync_turn("hello", "hi there", turn_id="t-1")
+    provider.sync_turn("hello", "hi there", turn_id="t-1")
+    assert len(store.list_messages(limit=100)) == 2
+
+    provider.sync_turn("hello", "hi there", turn_id="t-2")
+    provider.sync_turn("hello", "hi there", turn_id="t-2")
+    assert len(store.list_messages(limit=100)) == 4
+
+    provider.sync_turn("hello", "hi there")
+    provider.sync_turn("hello", "hi there")
+    assert len(store.list_messages(limit=100)) == 8
+
+
+def test_builtin_user_ai_aliases_are_first_write_wins(tmp_path: Path) -> None:
+    first = make_provider(tmp_path)
+    first_peer_id = first.user_peer_id
+    first.shutdown()
+
+    second = LocalMemoryProvider()
+    second.initialize(
+        "session-2",
+        hermes_home=str(tmp_path),
+        platform="telegram",
+        user_id="9999",
+        agent_identity="bob",
+    )
+    second_store = second.store
+    assert second_store is not None
+
+    # The global 'user' alias still resolves to the first session's peer even
+    # after a second user initialized on the same DB.
+    user_alias = second_store.get_alias("user")
+    assert user_alias is not None
+    assert user_alias["peer_id"] == first_peer_id
+    assert second.user_peer_id != first_peer_id
+
+
+def test_memory_search_include_related_finds_self_facts(tmp_path: Path) -> None:
+    provider = make_provider(tmp_path)
+    store = provider.store
+    assert store is not None
+    store.add_fact(
+        subject_peer_id=provider.assistant_peer_id,
+        observer_peer_id=provider.assistant_peer_id,
+        content="Bob uses the default dashboard service.",
+        kind="note",
+    )
+
+    legacy = parse_tool_result(
+        provider.handle_tool_call("memory_search", {"query": "dashboard service"})
+    )
+    assert legacy["results"] == []
+
+    related = parse_tool_result(
+        provider.handle_tool_call(
+            "memory_search",
+            {"query": "dashboard service", "include_related": True},
+        )
+    )
+    assert len(related["results"]) == 1
+    assert related["results"][0]["content"] == "Bob uses the default dashboard service."
+
+
+def test_memory_conclude_rejects_oversized_content(tmp_path: Path) -> None:
+    from hermes_local_memory.store import MAX_FACT_CHARS
+
+    provider = make_provider(tmp_path)
+    result = json.loads(
+        provider.handle_tool_call(
+            "memory_conclude",
+            {"content": "x" * (MAX_FACT_CHARS + 1)},
+        )
+    )
+    assert result["success"] is False
+    assert "exceeds" in result["error"]
+
+
+def test_search_messages_tool_returns_dated_history_hits(tmp_path: Path) -> None:
+    provider = make_provider(tmp_path)
+    store = provider.store
+    assert store is not None
+    # initialize() already registered session-1; upsert is idempotent.
+    store.upsert_session(
+        "session-1",
+        profile_id="default",
+        platform="telegram",
+        external_id=EXAMPLE_USER_ID,
+        title="Chat With Alice",
+    )
+    peer = store.resolve_peer("telegram:1001")
+    assert peer is not None
+    store.add_message(
+        session_id="session-1",
+        peer_id=peer["id"],
+        role="user",
+        content="The commit hash was 8f3a2c1 and the deploy finished Friday.",
+    )
+
+    result = parse_tool_result(
+        provider.handle_tool_call("memory_search_messages", {"query": "commit hash"})
+    )
+
+    assert result["results"]
+    hit = result["results"][0]
+    assert hit["session_id"] == "session-1"
+    assert hit["created_at"]
+    assert "8f3a2c1" in hit["content"]
+
+    # Empty query is rejected, not silently empty.
+    missing = json.loads(provider.handle_tool_call("memory_search_messages", {"query": "  "}))
+    assert missing["success"] is False
+    provider.shutdown()

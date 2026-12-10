@@ -107,6 +107,11 @@ def build_parser() -> argparse.ArgumentParser:
     messages.add_argument("--session", help="Filter by session id")
     messages.add_argument("--peer", help="Filter by peer id or alias")
     messages.add_argument("--limit", type=int, default=50, help="Maximum messages, default: 50")
+    messages.add_argument(
+        "--tail",
+        action="store_true",
+        help="Show the most recent messages instead of the oldest",
+    )
 
     facts = _add_readonly_table_command(sub, "facts", "List durable facts")
     facts.add_argument("--peer", help="Filter by peer id or alias")
@@ -119,6 +124,26 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--peer", help="Filter by peer id or alias")
     search.add_argument("--limit", type=int, default=10, help="Maximum results, default: 10")
     search.add_argument("--json", action="store_true", help="Print JSON")
+
+    search_messages = sub.add_parser("search-messages", help="Search raw message history")
+    search_messages.add_argument("query", help="Search query")
+    search_messages.add_argument("--session", help="Restrict to a session id")
+    search_messages.add_argument("--peer", help="Filter by peer id or alias")
+    search_messages.add_argument("--role", help="Restrict to a role (user/assistant/tool)")
+    search_messages.add_argument(
+        "--limit", type=int, default=10, help="Maximum results, default: 10"
+    )
+    search_messages.add_argument("--json", action="store_true", help="Print JSON")
+
+    doctor = sub.add_parser(
+        "doctor", help="Self-test: schema, FTS integrity, identity drift, builtin aliases"
+    )
+    doctor.add_argument("--json", action="store_true", help="Print JSON")
+
+    rebuild_index = sub.add_parser(
+        "rebuild-index", help="Rebuild FTS indexes from base tables (fixes search gaps)"
+    )
+    rebuild_index.add_argument("--json", action="store_true", help="Print JSON")
 
     context = sub.add_parser("context", help="Render inspectable local memory context")
     context.add_argument("--peer", required=True, help="Subject peer id or alias")
@@ -571,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
             identity_map=identity_map,
         )
         result = apply_honcho_import_plan(plan, backup=not args.no_backup) if args.apply else plan
-        _print_plan(result, as_json=args.json)
+        _print_import_plan(result, as_json=args.json)
         return 0
 
     if args.command == "import" and args.import_command == "hermes-markdown":
@@ -591,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.apply
             else plan
         )
-        _print_plan(result, as_json=args.json)
+        _print_import_plan(result, as_json=args.json)
         return 0
 
     if args.command == "import" and args.import_command == "honcho":
@@ -602,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
             target_db=Path(args.db).expanduser(),
             workspace=args.workspace,
         )
-        _print_plan(plan, as_json=args.json)
+        _print_import_plan(plan, as_json=args.json)
         return 0
 
     store = LocalMemoryStore(Path(args.db).expanduser())
@@ -629,10 +654,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "messages":
         peer_id = _resolve_optional_peer_id(store, args.peer)
-        _print_rows(
-            store.list_messages(session_id=args.session, peer_id=peer_id, limit=args.limit),
-            as_json=args.json,
-        )
+        rows = store.list_messages(session_id=args.session, peer_id=peer_id, limit=args.limit)
+        if args.tail:
+            rows = list(reversed(rows))
+        _print_rows(rows, as_json=args.json)
         return 0
     if args.command == "facts":
         peer_id = _resolve_optional_peer_id(store, args.peer)
@@ -651,6 +676,39 @@ def main(argv: list[str] | None = None) -> int:
         peer_id = _resolve_optional_peer_id(store, args.peer)
         _print_rows(store.search(args.query, peer_id=peer_id, limit=args.limit), as_json=args.json)
         return 0
+    if args.command == "search-messages":
+        peer_id = _resolve_optional_peer_id(store, args.peer)
+        _print_rows(
+            store.search_messages(
+                args.query,
+                session_id=args.session,
+                peer_id=peer_id,
+                role=args.role,
+                limit=args.limit,
+            ),
+            as_json=args.json,
+        )
+        return 0
+    if args.command == "doctor":
+        result = store.self_test()
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            for check in result["checks"]:
+                print(f"[{check['status'].upper():4}] {check['check']}: {check['detail']}")
+            print(f"doctor: {'OK' if result['ok'] else 'FAILURES PRESENT'}")
+        return 0 if result["ok"] else 1
+    if args.command == "rebuild-index":
+        status = store.rebuild_fts()
+        if args.json:
+            print(json.dumps(status, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"rebuilt: messages {status['messages']}/{status['messages_fts']}, "
+                f"facts {status['facts']}/{status['facts_fts']} — "
+                + ("healthy" if status["healthy"] else "STILL GAPED")
+            )
+        return 0 if status["healthy"] else 1
     if args.command == "context":
         peer_id = _resolve_required_peer_id(store, args.peer)
         observer_id = _resolve_required_peer_id(store, args.observer)
@@ -676,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
             apply=args.apply,
             limit=args.limit,
         )
-        _print_plan(plan, as_json=args.json)
+        _print_maintenance_plan(plan, as_json=args.json)
         return 0
     if args.command == "consolidation-packet":
         peer_id = _resolve_required_peer_id(store, args.peer)
@@ -796,7 +854,7 @@ def main(argv: list[str] | None = None) -> int:
             apply=args.apply,
             limit=args.limit,
         )
-        _print_plan(result, as_json=args.json)
+        _print_maintenance_plan(result, as_json=args.json)
         return 0
     if args.command == "reflection-packet":
         observer_id = _resolve_required_peer_id(store, args.observer)
@@ -890,7 +948,7 @@ def _read_card_items(path: Path) -> list[str]:
     return data
 
 
-def _print_plan(plan: dict[str, Any], *, as_json: bool) -> None:
+def _print_import_plan(plan: dict[str, Any], *, as_json: bool) -> None:
     if as_json:
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return
@@ -906,6 +964,58 @@ def _print_plan(plan: dict[str, Any], *, as_json: bool) -> None:
         print("warnings:")
         for warning in plan["warnings"]:
             print(f"  - {warning}")
+
+
+def _print_maintenance_plan(plan: dict[str, Any], *, as_json: bool) -> None:
+    """Render consolidation/maintenance plans, which have a different shape
+    from import plans (no source/target/warnings)."""
+    if as_json:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return
+    if "subject_peer_id" in plan:
+        print(
+            f"mode={plan['mode']} | "
+            f"peer={plan['subject_peer_id']} -> {plan['observer_peer_id']} | "
+            f"promote_candidates={plan['promote_candidates']}"
+        )
+        print("counts:")
+        for key, value in plan["counts"].items():
+            print(f"  {key}: {value}")
+        if plan.get("candidate_promotions"):
+            print("candidate promotions:")
+            for item in plan["candidate_promotions"]:
+                print(f"  {item['id']}: {item['content']}")
+        if plan.get("candidate_supersedes"):
+            print("candidate supersedes:")
+            for item in plan["candidate_supersedes"]:
+                print(f"  {item['id']}: {item['content']}")
+        if plan.get("card_additions"):
+            print("card additions:")
+            for item in plan["card_additions"]:
+                print(f"  {item}")
+        return
+    print(f"mode={plan['mode']} | promote_candidates={plan['promote_candidates']}")
+    print("counts:")
+    for key, value in plan["counts"].items():
+        print(f"  {key}: {value}")
+    for warning in plan.get("warnings", []):
+        print(f"WARNING [{warning['check']}] {warning['detail']}")
+        print(f"  fix: {warning['suggestion']}")
+    changed = [
+        pair
+        for pair in plan.get("pairs", [])
+        if any(
+            pair.get("counts", {}).get(key, 0)
+            for key in ("candidate_promotions", "candidate_supersedes", "card_additions")
+        )
+    ]
+    if changed:
+        print("pairs with changes:")
+        for pair in changed:
+            print(
+                f"  {pair['subject_peer_id']} -> {pair['observer_peer_id']}: "
+                f"{pair['counts']}"
+            )
 
 
 def _print_one(row: dict[str, Any], *, as_json: bool) -> None:
