@@ -359,3 +359,106 @@ def test_search_messages_returns_dated_hits_with_filters(tmp_path: Path) -> None
     assert len(limited) == 1
 
     assert store.search_messages("zzz-no-such-token") == []
+
+
+def _seed_message_store(tmp_path: Path) -> tuple[LocalMemoryStore, dict]:
+    store = LocalMemoryStore(tmp_path / "memory.sqlite")
+    store.initialize()
+    store.upsert_peer("alice", display_name="Alice", kind="human")
+    store.upsert_session(
+        "sess-a",
+        profile_id="default",
+        platform="telegram",
+        external_id="1001",
+        title="Session A",
+    )
+    msg = store.add_message(
+        session_id="sess-a",
+        peer_id="alice",
+        role="user",
+        content="The deploy token was 9f3a2c1.",
+    )
+    store.add_fact(
+        fact_id="alice_pref",
+        subject_peer_id="alice",
+        observer_peer_id="alice",
+        content="Alice prefers local-first memory.",
+        kind="preference",
+        status="active",
+    )
+    return store, msg
+
+
+def _empty_fts_indexes(store: LocalMemoryStore) -> None:
+    """Simulate index loss: drop the FTS tables and recreate them empty.
+
+    This is the state a corrupted or partially-restored database ends up
+    in: base rows exist, the search index does not know about them.
+    """
+    from hermes_local_memory.schema import SCHEMA_SQL
+
+    with store.transaction() as conn:
+        conn.execute("drop table messages_fts")
+        conn.execute("drop table facts_fts")
+        conn.executescript(SCHEMA_SQL)
+
+
+def test_detect_identity_drift_flags_ghost_peer_and_empty_user_alias(tmp_path: Path) -> None:
+    store, _msg = _seed_message_store(tmp_path)
+    store.set_alias("user", peer_id="alice", source="test", verified=True)
+
+    # Healthy baseline: no drift patterns.
+    assert store.detect_identity_drift() == []
+
+    # Drift: an empty runtime peer registers with an alias of its own name.
+    store.upsert_peer("tui-uid-1000", display_name="uid:1000", kind="human")
+    store.set_alias("tui-uid-1000", peer_id="tui-uid-1000", source="tui", verified=True)
+    checks = {w["check"] for w in store.detect_identity_drift()}
+    assert "ghost_peer" in checks
+
+    # Drift: the builtin user alias now points at the empty peer while
+    # alice holds the subject-role memory.
+    store.set_alias("user", peer_id="tui-uid-1000", source="test", verified=True)
+    checks = {w["check"] for w in store.detect_identity_drift()}
+    assert "builtin_alias_empty_peer" in checks
+
+
+def test_fts_status_detects_gap_and_rebuild_fixes_silent_misses(tmp_path: Path) -> None:
+    store, _msg = _seed_message_store(tmp_path)
+
+    status = store.fts_status()
+    assert status["healthy"] is True
+    assert status["messages_gap"] == 0
+    assert store.search_messages("9f3a2c1")
+
+    _empty_fts_indexes(store)
+
+    assert store.fts_status()["healthy"] is False
+    assert store.fts_status()["messages_gap"] == 1
+    # The failure mode is silent: the row exists but search misses it.
+    assert store.search_messages("9f3a2c1") == []
+
+    status = store.rebuild_fts()
+    assert status["healthy"] is True
+    assert store.search_messages("9f3a2c1")
+
+
+def test_self_test_passes_on_healthy_store_and_flags_fts_gap(tmp_path: Path) -> None:
+    store, _msg = _seed_message_store(tmp_path)
+    store.set_alias("user", peer_id="alice", source="test", verified=True)
+
+    result = store.self_test()
+    assert result["ok"] is True
+    by_check = {c["check"]: c for c in result["checks"]}
+    assert by_check["schema_version"]["status"] == "pass"
+    assert by_check["fts_integrity"]["status"] == "pass"
+    assert by_check["identity_drift"]["status"] == "pass"
+    assert by_check["builtin_alias:user"]["status"] == "pass"
+
+    _empty_fts_indexes(store)
+
+    result = store.self_test()
+    assert result["ok"] is False
+    by_check = {c["check"]: c for c in result["checks"]}
+    assert by_check["fts_integrity"]["status"] == "fail"
+    assert "rebuild-index" in by_check["fts_integrity"]["detail"]

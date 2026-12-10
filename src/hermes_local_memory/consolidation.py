@@ -184,6 +184,7 @@ def build_maintenance_plan(
         "counts": counts,
         "pairs": pair_plans,
         "writes": writes if apply else [],
+        "warnings": store.detect_identity_drift(),
     }
 
 

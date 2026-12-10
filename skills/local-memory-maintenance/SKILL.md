@@ -57,14 +57,15 @@ For most users, daily or more frequent.
 
 Runs:
 
-1. backup when applying;
-2. peer review for obvious identity repairs;
-3. reflection for stale windows;
-4. deterministic all-pairs maintenance;
-5. targeted candidate/card cleanup only when a prior phase reveals a bounded, obvious need;
-6. verification.
+1. `doctor` self-test (read-only: schema version, FTS index integrity, identity drift, builtin aliases);
+2. backup when applying;
+3. peer review for obvious identity repairs;
+4. reflection for stale windows;
+5. deterministic all-pairs maintenance;
+6. targeted candidate/card cleanup only when a prior phase reveals a bounded, obvious need;
+7. verification.
 
-Applies safe work automatically under `autopilot`. Reports only action-required/error by default.
+Applies safe work automatically under `autopilot`. Reports only action-required/error by default. If `doctor` reports an FTS gap, run `rebuild-index` before proceeding; if it reports identity drift, work the drift warnings in the maintenance plan (merge ghost peers, redirect the `user` alias) before consolidating.
 
 ### `quiet-care`
 
@@ -82,7 +83,7 @@ Runs daily-care plus broader candidate review and card review for peers with spa
 
 For operators, debugging, release checks, and adoption validation.
 
-Runs selected phases and produces an explicit report with backup path, changed counts, skipped/action-required items, and verification. Audit is a secondary mode, not the default product posture.
+Runs selected phases and produces an explicit report with backup path, changed counts, skipped/action-required items, and verification. Start with `doctor` — the read-only self-test whose exit code makes it suitable as a scheduled alert; follow a reported FTS gap with `rebuild-index`. Audit is a secondary mode, not the default product posture.
 
 ### `dry-run`
 
