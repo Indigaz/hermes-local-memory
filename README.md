@@ -1,3 +1,5 @@
+![Hermes Local Memory — local-first, inspectable, agent-controlled memory for Hermes Agent](assets/banner.png)
+
 # Hermes Local Memory
 
 **Local-first, inspectable, agent-controlled memory for Hermes Agent.**
@@ -10,7 +12,7 @@ The core idea is simple:
 
 This project is inspired by the good ideas in Honcho, especially peers/cards/consolidation, but deliberately chooses boring engineering: one local SQLite DB, explicit identity mapping, deterministic retrieval, source-labeled context, conservative maintenance dry-runs before writes, and agent-generated patches instead of hidden backend mutation.
 
-> Status: **alpha**. The store, provider, plugin shim, CLI inspection/repair tools, Hermes markdown import, Honcho API import, identity maps, peer/candidate/card review, reflection, and deterministic consolidation are implemented and tested. Do not switch a production Hermes setup without doing a trial import and inspection first.
+> Status: **alpha**. The store, provider, plugin shim, CLI inspection/repair tools, raw message history search, `doctor` self-test, FTS integrity repair, identity drift detection, Hermes markdown import, Honcho API import, identity maps, peer/candidate/card review, reflection, and deterministic consolidation are implemented and tested. Do not switch a production Hermes setup without doing a trial import and inspection first.
 
 ---
 
@@ -44,6 +46,7 @@ Hermes Local Memory is opinionated in the other direction:
 | --- | --- |
 | `memory_get_card` / `memory_set_card` | Read compact peer cards, or explicitly replace full cards with diffs; empty writes require `allow_empty=true`. |
 | `memory_search` | Search active durable facts through SQLite FTS5. |
+| `memory_search_messages` | Search the raw message history through SQLite FTS5 — the durable ground truth layer for exact identifiers, numbers, and dates that distilled facts may paraphrase away. Filter by session, peer, or role. |
 | `memory_context` | Show exactly what local memory would inject into the prompt. |
 | `memory_conclude` | Add durable facts with evidence links to the most recent synced user turn. |
 | `memory_consolidate` | Preview/apply deterministic fact lifecycle maintenance for one peer. It can promote safe candidates, supersede duplicates, and bootstrap empty cards from safe active facts; it does not append every active fact into existing cards. |
@@ -59,6 +62,9 @@ Hermes Local Memory is opinionated in the other direction:
 `hermes-local-memory` supports:
 
 - inspect peers, aliases, sessions, cards, messages, facts, search, and rendered context
+- search raw message history (`search-messages`) for exact identifiers, numbers, and dates
+- read-only `doctor` self-test: schema version, FTS index integrity, identity drift, builtin alias resolution — exits non-zero on hard failures so cron jobs can alert on it
+- idempotent `rebuild-index` to rebuild both FTS indexes from their base tables
 - explicit alias repair
 - explicit fact add/retract
 - full-card replacement from JSON
@@ -77,6 +83,17 @@ Hermes Local Memory is opinionated in the other direction:
 - validated consolidation patch dry-run/apply
 - Hermes plugin shim installation
 
+### Robustness and self-healing
+
+Memory systems fail quietly, so Local Memory treats integrity as a first-class feature:
+
+- **`doctor` self-test** — one read-only command reports schema version, FTS index-vs-base integrity, identity drift, and builtin alias resolution. Non-zero exit on hard failures makes it cron-friendly.
+- **FTS integrity repair** — index-side counts are checked through the FTS5 `*_docsize` shadow tables (plain SELECTs on external-content FTS tables proxy to the content table and cannot observe index state), and `rebuild-index` rebuilds both indexes from the base tables when they drift.
+- **Identity drift detection** — `detect_identity_drift()` flags ghost peers (aliases pointing at peers with zero memory in every role) and builtin `user` aliases resolving to a peer without subject-role memory while other peers hold it. This is the failure mode where runtime surfaces register new peer ids, context injection renders empty, and nothing errors. Drift warnings ride along in every maintenance plan.
+- **Versioned schema** — idempotent migrations run in place (currently schema v2): the `sessions.reflected_to_message_id` reflection checkpoint plus lookup indexes for fact status, session messages, peer aliases, and summary scope.
+- **Transactional writes** — `Store.transaction()` plus a connect busy timeout (default 5s); peer merges reassign facts, cards, and messages inside one transaction.
+- **Provider idempotency** — turn-scoped event ids make replayed or continued turns update instead of duplicate; builtin `user`/`ai` aliases are first-write-wins so they stop churning between platform sessions.
+
 ### Data model
 
 The SQLite store includes:
@@ -90,6 +107,9 @@ The SQLite store includes:
 - `facts` + FTS
 - `cards`
 - `summaries`
+- `schema_migrations`
+
+The schema is versioned (currently v2). Existing v1 databases migrate in place and idempotently on open.
 
 ---
 
@@ -195,6 +215,29 @@ hermes-local-memory --db memory.sqlite context \
   --peer alice \
   --observer bob \
   --query "what should I remember?"
+```
+
+Self-test the database (cron-friendly; non-zero exit on hard failures):
+
+```bash
+hermes-local-memory --db memory.sqlite doctor --json
+```
+
+Search raw message history for exact details (identifiers, numbers, dates):
+
+```bash
+hermes-local-memory --db memory.sqlite search-messages \
+  "project deadline" \
+  --peer alice \
+  --role user \
+  --limit 10 \
+  --json
+```
+
+If `doctor` reports FTS drift, rebuild the indexes from the base tables:
+
+```bash
+hermes-local-memory --db memory.sqlite rebuild-index --json
 ```
 
 Add explicit memory:
@@ -674,7 +717,7 @@ Recommended starting schedule: nightly. High-volume deployments can move to ever
 
 ```text
 src/hermes_local_memory/
-  cli.py             CLI for inspection, repair, import, consolidation, shim install
+  cli.py             CLI for inspection, repair, search, self-test, import, consolidation, shim install
   consolidation.py   Deterministic consolidation planner/apply logic
   peer_review.py     Agent peer/alias review packet and patch logic
   hermes_markdown_import.py  Hermes USER.md / MEMORY.md importer
@@ -682,8 +725,8 @@ src/hermes_local_memory/
   honcho_api.py      stdlib Honcho HTTP API exporter
   honcho_import.py   Honcho import planner/apply logic + identity maps
   provider.py        Hermes-compatible provider lifecycle and tools
-  schema.py          SQLite schema bootstrap
-  store.py           SQLite store and deterministic retrieval core
+  schema.py          SQLite schema bootstrap and versioned migrations
+  store.py           SQLite store, deterministic retrieval core, FTS integrity checks
 
 tests/
   test_*.py          Store, provider, CLI, import, plugin, consolidation tests
