@@ -125,6 +125,16 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--limit", type=int, default=10, help="Maximum results, default: 10")
     search.add_argument("--json", action="store_true", help="Print JSON")
 
+    search_messages = sub.add_parser("search-messages", help="Search raw message history")
+    search_messages.add_argument("query", help="Search query")
+    search_messages.add_argument("--session", help="Restrict to a session id")
+    search_messages.add_argument("--peer", help="Filter by peer id or alias")
+    search_messages.add_argument("--role", help="Restrict to a role (user/assistant/tool)")
+    search_messages.add_argument(
+        "--limit", type=int, default=10, help="Maximum results, default: 10"
+    )
+    search_messages.add_argument("--json", action="store_true", help="Print JSON")
+
     context = sub.add_parser("context", help="Render inspectable local memory context")
     context.add_argument("--peer", required=True, help="Subject peer id or alias")
     context.add_argument("--observer", required=True, help="Observer peer id or alias")
@@ -655,6 +665,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "search":
         peer_id = _resolve_optional_peer_id(store, args.peer)
         _print_rows(store.search(args.query, peer_id=peer_id, limit=args.limit), as_json=args.json)
+        return 0
+    if args.command == "search-messages":
+        peer_id = _resolve_optional_peer_id(store, args.peer)
+        _print_rows(
+            store.search_messages(
+                args.query,
+                session_id=args.session,
+                peer_id=peer_id,
+                role=args.role,
+                limit=args.limit,
+            ),
+            as_json=args.json,
+        )
         return 0
     if args.command == "context":
         peer_id = _resolve_required_peer_id(store, args.peer)

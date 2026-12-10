@@ -766,6 +766,55 @@ class LocalMemoryStore:
             ).fetchall()
             return [self._hydrate_fact(row) for row in rows]
 
+    def search_messages(
+        self,
+        query: str,
+        *,
+        session_id: str | None = None,
+        peer_id: str | None = None,
+        role: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Full-text search over the raw message history (messages_fts).
+
+        Raw history is the durable ground truth; facts are a distilled view
+        of it that can paraphrase away exact identifiers, numbers, and dates.
+        Hits carry session, peer, role, and created_at so callers can see
+        when and where each hit occurred and prefer the latest occurrence.
+        Results are ordered by bm25 relevance.
+        """
+        # Same quoting/OR strategy as search(): FTS5 syntax is not
+        # user-friendly, so plain terms are quoted and OR-joined.
+        terms = [term.replace('"', '""') for term in query.split() if term.strip()]
+        fts_query = " OR ".join(f'"{term}"' for term in terms) if terms else '""'
+        with self.transaction() as conn:
+            params: list[Any] = [fts_query]
+            where_filters = ""
+            if session_id is not None:
+                where_filters += " and m.session_id = ?"
+                params.append(session_id)
+            if peer_id is not None:
+                where_filters += " and m.peer_id = ?"
+                params.append(peer_id)
+            if role is not None:
+                where_filters += " and m.role = ?"
+                params.append(role)
+            params.append(limit)
+            rows = conn.execute(
+                f"""
+                select m.id, m.session_id, m.peer_id, m.role, m.content,
+                       m.created_at, m.source_message_id
+                from messages_fts x
+                join messages m on m.id = x.rowid
+                where messages_fts match ?
+                {where_filters}
+                order by bm25(messages_fts)
+                limit ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def message_exists_by_source_id(self, source_message_id: str) -> bool:
         with self.transaction() as conn:
             row = conn.execute(

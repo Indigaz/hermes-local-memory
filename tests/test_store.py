@@ -304,3 +304,58 @@ def test_initialize_migrates_v1_database(tmp_path: Path) -> None:
         assert row[0] == "2"
     finally:
         conn.close()
+
+
+def test_search_messages_returns_dated_hits_with_filters(tmp_path: Path) -> None:
+    store = LocalMemoryStore(tmp_path / "memory.sqlite")
+    store.initialize()
+    store.upsert_peer("alice", display_name="Alice", kind="human")
+    store.upsert_peer("bob", display_name="Bob", kind="ai")
+    store.upsert_session(
+        "sess-a",
+        profile_id="default",
+        platform="telegram",
+        external_id="1001",
+        title="Session A",
+    )
+    store.upsert_session(
+        "sess-b",
+        profile_id="default",
+        platform="telegram",
+        external_id="1002",
+        title="Session B",
+    )
+    store.add_message(
+        session_id="sess-a",
+        peer_id="alice",
+        role="user",
+        content="The router firmware upgrade completed at 03:14.",
+    )
+    store.add_message(
+        session_id="sess-b",
+        peer_id="bob",
+        role="assistant",
+        content="Router upgrade logged.",
+    )
+
+    # Raw history is searchable, and every hit carries provenance: when,
+    # where, and by whom it was said.
+    hits = store.search_messages("firmware upgrade")
+    assert len(hits) == 2
+    assert all(hit["created_at"] for hit in hits)
+    assert {hit["session_id"] for hit in hits} == {"sess-a", "sess-b"}
+    assert all(hit["role"] in {"user", "assistant"} for hit in hits)
+
+    scoped = store.search_messages("upgrade", session_id="sess-a")
+    assert [hit["session_id"] for hit in scoped] == ["sess-a"]
+
+    by_peer = store.search_messages("upgrade", peer_id="bob")
+    assert all(hit["peer_id"] == "bob" for hit in by_peer)
+
+    by_role = store.search_messages("upgrade", role="assistant")
+    assert all(hit["role"] == "assistant" for hit in by_role)
+
+    limited = store.search_messages("upgrade", limit=1)
+    assert len(limited) == 1
+
+    assert store.search_messages("zzz-no-such-token") == []

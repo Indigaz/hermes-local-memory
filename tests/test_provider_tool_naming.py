@@ -12,6 +12,7 @@ CANONICAL_TOOL_NAMES = {
     "memory_get_card",
     "memory_set_card",
     "memory_search",
+    "memory_search_messages",
     "memory_context",
     "memory_conclude",
     "memory_consolidate",
