@@ -120,9 +120,10 @@ Cards are compact profile snapshots used for cheap context injection.
 hermes-local-memory --db memory.sqlite messages
 hermes-local-memory --db memory.sqlite messages --session telegram-dm-1001
 hermes-local-memory --db memory.sqlite messages --peer alice --json
+hermes-local-memory --db memory.sqlite messages --session telegram-dm-1001 --tail
 ```
 
-Messages are raw history. This command is read-only and is intended for verification and evidence inspection.
+Messages are raw history. This command is read-only and is intended for verification and evidence inspection. `--tail` shows the most recent messages in a session instead of the oldest — useful for checking what was captured last without paging through the whole lane.
 
 ### List facts
 

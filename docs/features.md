@@ -14,6 +14,8 @@ $HERMES_HOME/memory/local_memory.sqlite
 
 The store uses SQLite FTS5 for text search and WAL mode for practical local concurrency.
 
+The schema is versioned (currently v2). On first open, existing v1 databases are migrated in place by an idempotent migration step recorded in the `schema_migrations` table: the v2 migration adds the `sessions.reflected_to_message_id` reflection checkpoint column plus lookup indexes for facts, session messages, peer aliases, and summaries. Re-opening an already-migrated database is a no-op.
+
 ### Profiles
 
 A profile represents a memory boundary. The store creates a `default` profile automatically. Future Hermes integration will map active Hermes profiles into this table.
@@ -41,6 +43,8 @@ ai                 -> Bob
 
 Aliases include source, confidence, and verification flags. This makes peers a first-class agent-maintained layer: Hermes can review new platform identities, map obvious aliases to canonical peers, and escalate ambiguous identities for human help instead of silently fragmenting memory.
 
+The built-in `user` and `ai` aliases are first-write-wins: once an alias exists it is never re-pointed by a later session, so platform sessions stop fighting over the friendly names. Runtime peer reconciliation complements this — when a fresh platform peer id resolves, via an existing alias, to a canonical peer, the runtime merges into the canonical peer instead of creating a parallel memory identity.
+
 ### Sessions
 
 Sessions represent conversation lanes. A Telegram DM, CLI conversation, or group chat can each have its own session. Session titles are metadata rather than primary identity.
@@ -67,11 +71,11 @@ Sessions represent conversation lanes. A Telegram DM, CLI conversation, or group
 
 ### Deterministic search
 
-`memory_search` searches active facts through SQLite FTS5.
+`memory_search` searches active facts through SQLite FTS5. Fact search is observer-aware: `search_facts(observer_peer_id=...)` returns facts owned by the observer when no subject is given, and cross-peer observation rows when a subject is given.
 
 ### Inspectable context injection
 
-`prefetch()` builds an injected context block. `memory_context` returns the exact same block for inspection. Context Builder v2 renders explicit sections for identity/session metadata, aliases, compact peer card, active durable facts, latest session summary, and query-relevant active facts. Candidate facts and raw message windows are excluded from ordinary prompt injection.
+`prefetch()` builds an injected context block. `memory_context` returns the exact same block for inspection. Context Builder v2 renders explicit sections for identity/session metadata, aliases, compact peer card, active durable facts, latest session summary, and query-relevant active facts. Candidate facts and raw message windows are excluded from ordinary prompt injection. Subject and observer identifiers are resolved through `peer_aliases`, so a runtime-scoped id (e.g. `desktop:uid:1000`) still sees the canonical peer's card and facts instead of an empty context.
 
 ### GitHub CI
 
@@ -191,7 +195,7 @@ Current API dry-run/apply support handles:
 - peer cards from the peer-card API
 - conclusions as `candidate` facts
 
-Use `--dry-run` to preview and `--apply` to write. Apply mode is additive and idempotent; it does not mutate Honcho and does not switch the active Hermes provider. Existing target DBs are backed up automatically unless `--no-backup` is passed.
+Use `--dry-run` to preview and `--apply` to write. Apply mode is additive and idempotent; it does not mutate Honcho and does not switch the active Hermes provider. Existing target DBs are backed up automatically unless `--no-backup` is passed. The API importer is resilient to partial Honcho availability: per-card 400/403/404 responses are skipped with a warning instead of aborting the whole run, and over-long imported content is truncated with a warning rather than failing the import.
 
 A secondary SQLite fixture importer remains available for tests and local forensic exports:
 
@@ -215,6 +219,8 @@ Reflection is the dreaming-like process, but implemented as an explicit agent wo
 4. validates evidence message IDs against the packet window
 5. writes new memories as `candidate` facts, not active facts
 6. writes session summaries as reflection checkpoints
+
+Reflection durability is checkpoint-based: each session tracks `reflected_to_message_id`, and the checkpoint advances only after a patch apply succeeds. A failed apply leaves the message range eligible for retry, so messages are neither silently skipped nor re-reflected forever. `reflection-maintenance` and `consolidation-maintenance` accept `--observer`/`--subject` to scope the run.
 
 CLI examples:
 
