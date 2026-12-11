@@ -142,7 +142,7 @@ hermes-local-memory --help
 Use a checkout only if you want to develop, test unreleased changes, or run directly from source:
 
 ```bash
-git clone https://github.com/smarzola/hermes-local-memory.git
+git clone https://github.com/Indigaz/hermes-local-memory.git
 cd hermes-local-memory
 python -m venv .venv
 source .venv/bin/activate
@@ -739,7 +739,7 @@ tests/
 Clone the repository before running development commands:
 
 ```bash
-git clone https://github.com/smarzola/hermes-local-memory.git
+git clone https://github.com/Indigaz/hermes-local-memory.git
 cd hermes-local-memory
 python -m venv .venv
 source .venv/bin/activate

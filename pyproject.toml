@@ -37,10 +37,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/smarzola/hermes-local-memory"
-Repository = "https://github.com/smarzola/hermes-local-memory"
-Issues = "https://github.com/smarzola/hermes-local-memory/issues"
-Changelog = "https://github.com/smarzola/hermes-local-memory/releases"
+Homepage = "https://github.com/Indigaz/hermes-local-memory"
+Repository = "https://github.com/Indigaz/hermes-local-memory"
+Issues = "https://github.com/Indigaz/hermes-local-memory/issues"
+Changelog = "https://github.com/Indigaz/hermes-local-memory/releases"
 
 [project.scripts]
 hermes-local-memory = "hermes_local_memory.cli:main"
